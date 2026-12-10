@@ -90,12 +90,31 @@
         "lastSeq": { "type": "number" }
       },
       "required": ["lastSeq"]
+    },
+    "FotoGasDocumento": {
+      "title": "FotoGasDocumento",
+      "description": "Evidencia fotográfica o PDF de tirilla de gases venosos o arteriales almacenada en la nube para sincronización multidispositivo.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 3, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "pacienteId": { "type": "string", "minLength": 3, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "tipo": { "type": "string", "enum": ["venosa", "arterial"] },
+        "mimeType": { "type": "string", "enum": ["image/jpeg", "image/png", "image/webp", "application/pdf"] },
+        "fileName": { "type": "string", "minLength": 1, "maxLength": 200 },
+        "dataBase64": { "type": "string", "minLength": 16, "maxLength": 950000 },
+        "fechaCaptura": { "type": "number" }
+      },
+      "required": ["id", "pacienteId", "tipo", "mimeType", "fileName", "dataBase64", "fechaCaptura"]
     }
   },
   "firestore": {
     "/pacientes/{pacienteId}": {
       "schema": { "$ref": "#/entities/PacienteRegistro" },
       "description": "Colección principal de casos de sepsis pediátrica DETECTO HILA compartida en la nube entre todos los dispositivos."
+    },
+    "/pacientes/{pacienteId}/fotosGases/{fotoId}": {
+      "schema": { "$ref": "#/entities/FotoGasDocumento" },
+      "description": "Subcolección en la nube para fotos de tirillas de gases venosos/arteriales accesibles desde cualquier dispositivo."
     },
     "/counters/{counterId}": {
       "schema": { "$ref": "#/entities/PacientesCounter" },

@@ -1,5 +1,7 @@
 import React, { useState, useEffect, useRef } from "react";
 import * as pdfjsLib from "pdfjs-dist";
+import { doc, setDoc } from "firebase/firestore";
+import { db } from "../firebase";
 import { PacienteRegistro, LaboratoriosDOMData, FotoGasClinico } from "../types";
 import { FormattedTimeInput } from "./FormattedTimeInput";
 import {
@@ -7,6 +9,11 @@ import {
   calcSpFiO2,
   evaluarPlaquetasHemograma,
 } from "../utils/clinicaGases";
+import {
+  comprimirImagenRapida,
+  esDispositivoMovil,
+  parseJsonSafe,
+} from "../utils/imagenRapida";
 import {
   Wind,
   Calculator,
@@ -26,6 +33,8 @@ import {
   X,
   Trash2,
   FileCheck2,
+  Unlock,
+  ShieldCheck,
 } from "lucide-react";
 
 pdfjsLib.GlobalWorkerOptions.workerSrc = new URL(
@@ -71,6 +80,10 @@ export const ModuloTerapias: React.FC<ModuloTerapiasProps> = ({
   const [errorGases, setErrorGases] = useState<string | null>(null);
   const [infoExtraccion, setInfoExtraccion] = useState<string | null>(null);
   const [fotoAmpliada, setFotoAmpliada] = useState<FotoGasClinico | null>(null);
+  const [mostrarOverrideManual, setMostrarOverrideManual] = useState<boolean>(false);
+  const [motivoOverrideManual, setMotivoOverrideManual] = useState<string>("");
+  const [errorOverrideManual, setErrorOverrideManual] = useState<string | null>(null);
+  const [guardandoOverride, setGuardandoOverride] = useState<boolean>(false);
 
   // Cámara en vivo (desktop/móvil) + inputs ocultos
   const [camaraTipo, setCamaraTipo] = useState<"venosa" | "arterial" | null>(null);
@@ -128,6 +141,11 @@ export const ModuloTerapias: React.FC<ModuloTerapiasProps> = ({
       setFotosGases(currObj.fotosGases);
       setErrorGases(null);
       setInfoExtraccion(null);
+      setMostrarOverrideManual(false);
+      setErrorOverrideManual(null);
+      setMotivoOverrideManual(
+        pacienteSeleccionado.laboratorios?.autorizacionGasesArteriales?.motivo || ""
+      );
       return;
     }
 
@@ -161,7 +179,12 @@ export const ModuloTerapias: React.FC<ModuloTerapiasProps> = ({
   const abrirCamara = async (tipo: "venosa" | "arterial") => {
     setErrorGases(null);
     setErrorCamara(null);
-    if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+    // En teléfonos/tablets abrir directamente la cámara nativa con autoenfoque macro
+    if (
+      esDispositivoMovil() ||
+      !navigator.mediaDevices ||
+      !navigator.mediaDevices.getUserMedia
+    ) {
       if (tipo === "venosa") camVenosaFallbackRef.current?.click();
       else camArterialFallbackRef.current?.click();
       return;
@@ -185,8 +208,180 @@ export const ModuloTerapias: React.FC<ModuloTerapiasProps> = ({
     }
   };
 
+  const ejecutarCapturaYAnalisis = async (
+    tipoMuestra: "venosa" | "arterial",
+    imageForServerBase64: string,
+    mimeForServer: string,
+    fileName: string,
+    extractedText = ""
+  ) => {
+    if (!pacienteSeleccionado) return;
+
+    const pacId = pacienteSeleccionado.id;
+    const guardarFotoDirectoFirestore = async (): Promise<string> => {
+      const fotoId = `foto_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
+      await setDoc(doc(db, "pacientes", pacId, "fotosGases", fotoId), {
+        id: fotoId,
+        pacienteId: pacId,
+        tipo: tipoMuestra,
+        mimeType: mimeForServer,
+        fileName: fileName.slice(0, 190) || `${fotoId}.jpg`,
+        dataBase64: imageForServerBase64,
+        fechaCaptura: Date.now(),
+      });
+      return `/api/terapias/foto/${pacId}/${fotoId}`;
+    };
+
+    // Ejecutar guardado en la nube e interpretación IA en paralelo para máxima velocidad
+    const savePromise = fetch("/api/terapias/guardar-foto", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        pacienteId: pacId,
+        tipo: tipoMuestra,
+        imageBase64: imageForServerBase64,
+        mimeType: mimeForServer,
+        fileName,
+      }),
+    })
+      .then((r) => parseJsonSafe(r))
+      .catch(() => ({ ok: false, status: 0, data: null, rawText: "" }));
+
+    const aiPromise = fetch("/api/terapias/interpretar-gases", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        fileBase64: imageForServerBase64,
+        mimeType: mimeForServer,
+        extractedText: extractedText || undefined,
+        fileName,
+        tipoMuestraEsperado: tipoMuestra,
+      }),
+    }).then((r) => parseJsonSafe(r));
+
+    const [saveRes, aiRes] = await Promise.all([savePromise, aiPromise]);
+
+    let fotoUrl = saveRes.ok && saveRes.data?.url ? String(saveRes.data.url) : "";
+    if (!fotoUrl) {
+      fotoUrl = await guardarFotoDirectoFirestore();
+    }
+
+    if (!aiRes.ok || !aiRes.data) {
+      const msgHtml = aiRes.rawText?.trim().startsWith("<")
+        ? `El servidor devolvió una respuesta temporal (HTTP ${aiRes.status}). Intente nuevamente.`
+        : aiRes.data?.error ||
+          aiRes.rawText?.slice(0, 160) ||
+          "No se pudo interpretar la tirilla de gases.";
+      throw new Error(msgHtml);
+    }
+
+    const aiPayload = aiRes.data;
+
+    let nextLactato = { ...lactatoSerico };
+    let nextGases = { ...gasesPaFiO2 };
+    let nextSpFi = { ...spFiO2 };
+    let resumenFoto = "";
+
+    if (tipoMuestra === "venosa") {
+      const cLacVal = aiPayload.cLac ? `${aiPayload.cLac} mmol/L` : "";
+      const fhVal = aiPayload.fechaCompleta || aiPayload.fechaHora || "";
+      if (cLacVal) {
+        nextLactato = {
+          checked: true,
+          fechaHora: fhVal,
+          valor: cLacVal,
+        };
+        setLactatoSerico(nextLactato);
+      }
+      resumenFoto = cLacVal
+        ? `Venosa · cLac: ${cLacVal}`
+        : aiPayload.evidencia || "Muestra venosa cargada";
+      setInfoExtraccion(
+        cLacVal
+          ? `Muestra Venosa interpretada: Lactato sérico (cLac) = ${cLacVal}${
+              fhVal ? ` (${fhVal})` : ""
+            }.`
+          : "Foto venosa guardada en la nube. No se detectó cLac legible; puede digitarlo manualmente."
+      );
+    } else {
+      const pO2Val = aiPayload.pO2 || "";
+      const sO2Val = aiPayload.sO2 || "";
+      const fio2Val = aiPayload.fio2 || "";
+      const horaVal = aiPayload.fechaHora || "";
+      const pafiVal =
+        aiPayload.pafiCalculado ||
+        (pO2Val && fio2Val ? calcPaFiO2(pO2Val, fio2Val) : "") ||
+        aiPayload.pao2Fio2Equipo ||
+        "";
+      const safiVal =
+        aiPayload.safiCalculado ||
+        (sO2Val && fio2Val ? calcSpFiO2(sO2Val, fio2Val) : "");
+
+      if (pO2Val || fio2Val || pafiVal) {
+        nextGases = {
+          checked: true,
+          fechaHora: horaVal,
+          pao2: pO2Val,
+          fio2: fio2Val,
+          resultado: pafiVal,
+        };
+        setGasesPaFiO2(nextGases);
+      }
+      if (sO2Val || fio2Val || safiVal) {
+        nextSpFi = {
+          checked: true,
+          fechaHora: horaVal,
+          spo2: sO2Val,
+          fio2: fio2Val,
+          resultado: safiVal,
+        };
+        setSpFiO2(nextSpFi);
+      }
+      resumenFoto = `Arterial · PaFiO₂: ${pafiVal || "—"} | SpFiO₂: ${
+        safiVal || "—"
+      }`;
+      setInfoExtraccion(
+        `Gases Arteriales interpretados: PaO₂=${pO2Val || "—"}, sO₂=${
+          sO2Val || "—"
+        }%, FiO₂=${fio2Val || "—"} → PaFiO₂=${pafiVal || "—"} | SpFiO₂ (SaFiO₂)=${
+          safiVal || "—"
+        }.`
+      );
+    }
+
+    const nuevaFoto: FotoGasClinico = {
+      id: `gas-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+      tipo: tipoMuestra,
+      url: fotoUrl,
+      nombreArchivo: fileName,
+      fechaHora: aiPayload.fechaCompleta || aiPayload.fechaHora || "",
+      fechaCaptura: Date.now(),
+      resumen: resumenFoto,
+    };
+    const nextFotos = [...fotosGases, nuevaFoto];
+    setFotosGases(nextFotos);
+    dirtyRef.current = true;
+
+    // Persistir inmediatamente en Cloud Firestore para sincronización multidispositivo
+    await onActualizarPaciente(pacId, {
+      laboratorios: {
+        lactatoSerico: nextLactato,
+        gasesPaFiO2: nextGases,
+        spFiO2: nextSpFi,
+        fotosGases: nextFotos,
+      },
+    });
+    lastSnapRef.current = JSON.stringify({
+      lactatoSerico: nextLactato,
+      gasesPaFiO2: nextGases,
+      spFiO2: nextSpFi,
+      fotosGases: nextFotos,
+    });
+    dirtyRef.current = false;
+  };
+
   const capturarFotoCamara = async () => {
-    if (!videoRef.current || !camaraTipo) return;
+    if (!videoRef.current || !camaraTipo || !pacienteSeleccionado || procesandoTipo) return;
     const video = videoRef.current;
     const width = video.videoWidth || 1280;
     const height = video.videoHeight || 720;
@@ -199,62 +394,25 @@ export const ModuloTerapias: React.FC<ModuloTerapiasProps> = ({
     const tipo = camaraTipo;
     detenerCamara();
 
-    canvas.toBlob(
-      async (blob) => {
-        if (!blob) return;
-        const file = new File([blob], `camara_${tipo}_${Date.now()}.jpg`, {
-          type: "image/jpeg",
-        });
-        await procesarArchivoGases(file, tipo);
-      },
-      "image/jpeg",
-      0.88
-    );
+    setErrorGases(null);
+    setInfoExtraccion(null);
+    setProcesandoTipo(tipo);
+    try {
+      const comp = await comprimirImagenRapida(canvas, 1080, 0.76, 850000);
+      await ejecutarCapturaYAnalisis(
+        tipo,
+        comp.base64,
+        comp.mime,
+        `camara_${tipo}_${Date.now()}.jpg`
+      );
+    } catch (err: any) {
+      setErrorGases(
+        err?.message || "No se pudo procesar o guardar la foto de la muestra."
+      );
+    } finally {
+      setProcesandoTipo(null);
+    }
   };
-
-  const comprimirImagenBase64 = (
-    file: File
-  ): Promise<{ base64: string; mime: string }> =>
-    new Promise((resolve, reject) => {
-      const url = URL.createObjectURL(file);
-      const img = new Image();
-      img.onload = () => {
-        try {
-          const maxDim = 1600;
-          let { width, height } = img;
-          if (width > maxDim || height > maxDim) {
-            const ratio = Math.min(maxDim / width, maxDim / height);
-            width = Math.round(width * ratio);
-            height = Math.round(height * ratio);
-          }
-          const canvas = document.createElement("canvas");
-          canvas.width = width;
-          canvas.height = height;
-          const ctx = canvas.getContext("2d");
-          if (!ctx) {
-            URL.revokeObjectURL(url);
-            reject(new Error("No se pudo inicializar el lienzo de imagen."));
-            return;
-          }
-          ctx.drawImage(img, 0, 0, width, height);
-          const dataUrl = canvas.toDataURL("image/jpeg", 0.84);
-          URL.revokeObjectURL(url);
-          const idx = dataUrl.indexOf(",");
-          resolve({
-            base64: idx >= 0 ? dataUrl.slice(idx + 1) : dataUrl,
-            mime: "image/jpeg",
-          });
-        } catch (e) {
-          URL.revokeObjectURL(url);
-          reject(e);
-        }
-      };
-      img.onerror = () => {
-        URL.revokeObjectURL(url);
-        reject(new Error("No se pudo cargar la imagen seleccionada."));
-      };
-      img.src = url;
-    });
 
   const procesarArchivoGases = async (
     file: File,
@@ -264,18 +422,15 @@ export const ModuloTerapias: React.FC<ModuloTerapiasProps> = ({
     setErrorGases(null);
     setInfoExtraccion(null);
 
-    const lower = file.name.toLowerCase();
+    const lower = (file.name || "").toLowerCase();
     const isPdf = file.type === "application/pdf" || lower.endsWith(".pdf");
     const isImage =
       file.type.startsWith("image/") ||
-      lower.endsWith(".jpg") ||
-      lower.endsWith(".jpeg") ||
-      lower.endsWith(".png") ||
-      lower.endsWith(".webp");
+      /\.(jpg|jpeg|png|webp|heic|heif|bmp)$/i.test(lower);
 
     if (!isPdf && !isImage) {
       setErrorGases(
-        "Formato inválido. Adjunte una foto (JPG, PNG, WEBP) o un archivo PDF de la tirilla."
+        "Formato inválido. Adjunte una foto (JPG, PNG, WEBP, HEIC) o un archivo PDF de la tirilla."
       );
       return;
     }
@@ -297,19 +452,19 @@ export const ModuloTerapias: React.FC<ModuloTerapiasProps> = ({
           .replace(/\s+/g, " ")
           .trim();
 
-        const viewport = page.getViewport({ scale: 1.6 });
+        const viewport = page.getViewport({ scale: 1.3 });
         const canvas = document.createElement("canvas");
         canvas.width = Math.floor(viewport.width);
         canvas.height = Math.floor(viewport.height);
         const ctx = canvas.getContext("2d");
         if (ctx) {
           await page.render({ canvasContext: ctx, canvas, viewport }).promise;
-          const dataUrl = canvas.toDataURL("image/jpeg", 0.84);
-          imageForServerBase64 = dataUrl.slice(dataUrl.indexOf(",") + 1);
+          const compPdf = await comprimirImagenRapida(canvas, 1200, 0.76, 850000);
+          imageForServerBase64 = compPdf.base64;
         }
         pdf.cleanup();
       } else {
-        const comp = await comprimirImagenBase64(file);
+        const comp = await comprimirImagenRapida(file, 1080, 0.76, 850000);
         imageForServerBase64 = comp.base64;
         mimeForServer = comp.mime;
       }
@@ -318,146 +473,13 @@ export const ModuloTerapias: React.FC<ModuloTerapiasProps> = ({
         throw new Error("No se pudo procesar la imagen del documento.");
       }
 
-      // 1. Guardar foto en el servidor para historial ("ojito")
-      const saveResp = await fetch("/api/terapias/guardar-foto", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          pacienteId: pacienteSeleccionado.id,
-          tipo: tipoMuestra,
-          imageBase64: imageForServerBase64,
-          mimeType: mimeForServer,
-          fileName: file.name,
-        }),
-      });
-      const savePayload = await saveResp.json();
-      if (!saveResp.ok || !savePayload?.url) {
-        throw new Error(
-          savePayload?.error || "No se pudo guardar la foto en el servidor."
-        );
-      }
-
-      // 2. Interpretar tirilla con IA (Venosa -> cLac | Arterial -> pO2, sO2, FO2(I) -> PaFiO2 y SpFiO2)
-      const aiResp = await fetch("/api/terapias/interpretar-gases", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          fileBase64: imageForServerBase64,
-          mimeType: mimeForServer,
-          extractedText: extractedText || undefined,
-          fileName: file.name,
-          tipoMuestraEsperado: tipoMuestra,
-        }),
-      });
-      const aiPayload = await aiResp.json();
-      if (!aiResp.ok || !aiPayload) {
-        throw new Error(
-          aiPayload?.error || "No se pudo interpretar la tirilla de gases."
-        );
-      }
-
-      let nextLactato = { ...lactatoSerico };
-      let nextGases = { ...gasesPaFiO2 };
-      let nextSpFi = { ...spFiO2 };
-      let resumenFoto = "";
-
-      if (tipoMuestra === "venosa") {
-        const cLacVal = aiPayload.cLac ? `${aiPayload.cLac} mmol/L` : "";
-        const fhVal = aiPayload.fechaCompleta || aiPayload.fechaHora || "";
-        if (cLacVal) {
-          nextLactato = {
-            checked: true,
-            fechaHora: fhVal,
-            valor: cLacVal,
-          };
-          setLactatoSerico(nextLactato);
-        }
-        resumenFoto = cLacVal
-          ? `Venosa · cLac: ${cLacVal}`
-          : aiPayload.evidencia || "Muestra venosa cargada";
-        setInfoExtraccion(
-          cLacVal
-            ? `Muestra Venosa interpretada: Lactato sérico (cLac) = ${cLacVal}${
-                fhVal ? ` (${fhVal})` : ""
-              }.`
-            : "Foto venosa guardada en el servidor. No se detectó cLac legible; puede digitarlo manualmente."
-        );
-      } else {
-        const pO2Val = aiPayload.pO2 || "";
-        const sO2Val = aiPayload.sO2 || "";
-        const fio2Val = aiPayload.fio2 || "";
-        const horaVal = aiPayload.fechaHora || "";
-        const pafiVal =
-          aiPayload.pafiCalculado ||
-          (pO2Val && fio2Val ? calcPaFiO2(pO2Val, fio2Val) : "") ||
-          aiPayload.pao2Fio2Equipo ||
-          "";
-        const safiVal =
-          aiPayload.safiCalculado ||
-          (sO2Val && fio2Val ? calcSpFiO2(sO2Val, fio2Val) : "");
-
-        if (pO2Val || fio2Val || pafiVal) {
-          nextGases = {
-            checked: true,
-            fechaHora: horaVal,
-            pao2: pO2Val,
-            fio2: fio2Val,
-            resultado: pafiVal,
-          };
-          setGasesPaFiO2(nextGases);
-        }
-        if (sO2Val || fio2Val || safiVal) {
-          nextSpFi = {
-            checked: true,
-            fechaHora: horaVal,
-            spo2: sO2Val,
-            fio2: fio2Val,
-            resultado: safiVal,
-          };
-          setSpFiO2(nextSpFi);
-        }
-        resumenFoto = `Arterial · PaFiO₂: ${pafiVal || "—"} | SpFiO₂: ${
-          safiVal || "—"
-        }`;
-        setInfoExtraccion(
-          `Gases Arteriales interpretados: PaO₂=${pO2Val || "—"}, sO₂=${
-            sO2Val || "—"
-          }%, FiO₂=${fio2Val || "—"} → PaFiO₂=${pafiVal || "—"} | SpFiO₂ (SaFiO₂)=${
-            safiVal || "—"
-          }.`
-        );
-      }
-
-      const nuevaFoto: FotoGasClinico = {
-        id: `gas-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
-        tipo: tipoMuestra,
-        url: savePayload.url,
-        nombreArchivo: file.name,
-        fechaHora: aiPayload.fechaCompleta || aiPayload.fechaHora || "",
-        fechaCaptura: Date.now(),
-        resumen: resumenFoto,
-      };
-      const nextFotos = [...fotosGases, nuevaFoto];
-      setFotosGases(nextFotos);
-      dirtyRef.current = true;
-
-      // Persistir inmediatamente la foto y valores extraídos para que quede en el historial ("ojito")
-      await onActualizarPaciente(pacienteSeleccionado.id, {
-        laboratorios: {
-          ...(pacienteSeleccionado.laboratorios || {}),
-          lactatoSerico: nextLactato,
-          gasesPaFiO2: nextGases,
-          spFiO2: nextSpFi,
-          fotosGases: nextFotos,
-        },
-      });
-      lastSnapRef.current = JSON.stringify({
-        lactatoSerico: nextLactato,
-        gasesPaFiO2: nextGases,
-        spFiO2: nextSpFi,
-        fotosGases: nextFotos,
-      });
-      dirtyRef.current = false;
+      await ejecutarCapturaYAnalisis(
+        tipoMuestra,
+        imageForServerBase64,
+        mimeForServer,
+        file.name || `foto_${tipoMuestra}.jpg`,
+        extractedText
+      );
     } catch (err: any) {
       setErrorGases(
         err?.message || "No se pudo procesar o guardar la foto de la muestra."
@@ -477,13 +499,59 @@ export const ModuloTerapias: React.FC<ModuloTerapiasProps> = ({
     setFotosGases(nextFotos);
     await onActualizarPaciente(pacienteSeleccionado.id, {
       laboratorios: {
-        ...(pacienteSeleccionado.laboratorios || {}),
         lactatoSerico,
         gasesPaFiO2,
         spFiO2,
         fotosGases: nextFotos,
       },
     });
+  };
+
+  const handleAutorizarGasesManual = async () => {
+    if (!pacienteSeleccionado || guardandoOverride) return;
+    const motivoTrim = motivoOverrideManual.trim();
+    if (motivoTrim.length < 4) {
+      setErrorOverrideManual(
+        "Debe escribir un comentario clínico explicando por qué habilita gases arteriales sin el resultado de plaquetas sugerido."
+      );
+      return;
+    }
+    setErrorOverrideManual(null);
+    setGuardandoOverride(true);
+    const fechaBogota = new Intl.DateTimeFormat("es-CO", {
+      timeZone: "America/Bogota",
+      day: "2-digit",
+      month: "2-digit",
+      hour: "2-digit",
+      minute: "2-digit",
+      hour12: false,
+    }).format(new Date());
+
+    try {
+      await onActualizarPaciente(pacienteSeleccionado.id, {
+        laboratorios: {
+          lactatoSerico,
+          gasesPaFiO2,
+          spFiO2,
+          fotosGases,
+          autorizacionGasesArteriales: {
+            habilitadoManual: true,
+            motivo: motivoTrim,
+            fechaHora: fechaBogota,
+          },
+        },
+      });
+      setMostrarOverrideManual(false);
+      setInfoExtraccion(
+        `Gases arteriales habilitados manualmente por médico. Motivo: ${motivoTrim}`
+      );
+    } catch (e: any) {
+      setErrorOverrideManual(
+        e?.message || "No se pudo guardar la habilitación manual."
+      );
+    } finally {
+      setGuardandoOverride(false);
+    }
   };
 
   const updateLactato = (
@@ -554,7 +622,6 @@ export const ModuloTerapias: React.FC<ModuloTerapiasProps> = ({
         ahoraTs;
 
       const updatedLabs: LaboratoriosDOMData = {
-        ...(pacienteSeleccionado.laboratorios || {}),
         lactatoSerico,
         gasesPaFiO2,
         spFiO2,
@@ -613,7 +680,8 @@ export const ModuloTerapias: React.FC<ModuloTerapiasProps> = ({
     const segsModulo = segsRestantes % 60;
 
     const evalPlaquetas = evaluarPlaquetasHemograma(
-      pacienteSeleccionado.laboratorios?.hemograma
+      pacienteSeleccionado.laboratorios?.hemograma,
+      pacienteSeleccionado.laboratorios?.autorizacionGasesArteriales
     );
     const arterialHabilitado = evalPlaquetas.gasesArterialesHabilitados;
 
@@ -726,7 +794,7 @@ export const ModuloTerapias: React.FC<ModuloTerapiasProps> = ({
               </div>
             </div>
 
-            <div className="lg:max-w-xl w-full">
+            <div className="lg:max-w-xl w-full space-y-2">
               {evalPlaquetas.estado === "adecuadas" && (
                 <div className="bg-emerald-50 border-2 border-emerald-500 text-emerald-950 rounded-xl px-3.5 py-2.5 flex items-start gap-2 shadow-sm">
                   <CheckCircle2 className="w-5 h-5 text-emerald-600 shrink-0 mt-0.5" />
@@ -749,7 +817,7 @@ export const ModuloTerapias: React.FC<ModuloTerapiasProps> = ({
                       Riesgo de trombocitopenia ({evalPlaquetas.plaquetasFormateadas} plaquetas/µL &lt; 50.000/µL)
                     </span>
                     <span className="font-bold text-red-900">
-                      Alerta únicamente como sugerencia: se plantea evitar la punción arterial de acuerdo con la condición clínica y el protocolo institucional.
+                      Alerta únicamente como sugerencia: se plantea evitar la punción arterial. Solo puede ordenarse si el médico los habilita manualmente con comentario clínico.
                     </span>
                   </div>
                 </div>
@@ -761,12 +829,73 @@ export const ModuloTerapias: React.FC<ModuloTerapiasProps> = ({
                   <Lock className="w-5 h-5 text-amber-700 shrink-0 mt-0.5" />
                   <div className="text-xs leading-snug">
                     <span className="font-black block">
-                      Gases arteriales deshabilitados hasta resultado del Hemograma completo
+                      Gases arteriales en espera de Hemograma completo (≥ 50.000 plaquetas/µL)
                     </span>
                     <span className="font-semibold text-amber-900">
-                      Solo cuando Laboratorio registre el recuento de plaquetas en el Hemograma completo se habilitará el cargue de gases arteriales. Las muestras venosas (Lactato sérico) y oximetría SpFiO₂ permanecen disponibles.
+                      Se habilitan automáticamente cuando Laboratorio registre el recuento de plaquetas sugerido, o si el médico los habilita manualmente con comentario obligatorio.
                     </span>
                   </div>
+                </div>
+              )}
+
+              {evalPlaquetas.habilitadoManual && !evalPlaquetas.habilitadoPorPlaquetas && (
+                <div className="bg-sky-50 border-2 border-[#0057b8] text-slate-900 rounded-xl px-3.5 py-2 flex items-start gap-2 shadow-sm">
+                  <ShieldCheck className="w-4 h-4 text-[#0057b8] shrink-0 mt-0.5" />
+                  <div className="text-xs leading-snug">
+                    <span className="font-black text-[#0057b8] block">
+                      ✓ Gases arteriales habilitados manualmente por médico
+                    </span>
+                    <span className="font-semibold text-slate-800">
+                      Motivo: {evalPlaquetas.motivoHabilitacionManual}
+                    </span>
+                  </div>
+                </div>
+              )}
+
+              {!evalPlaquetas.habilitadoPorPlaquetas && (
+                <div className="space-y-2">
+                  <button
+                    type="button"
+                    onClick={() => setMostrarOverrideManual((v) => !v)}
+                    className="bg-[#0057b8] hover:bg-blue-700 text-white font-black text-xs px-3.5 py-2 rounded-xl inline-flex items-center gap-1.5 shadow cursor-pointer"
+                  >
+                    <Unlock className="w-3.5 h-3.5" />
+                    <span>
+                      {evalPlaquetas.habilitadoManual
+                        ? "Editar comentario de habilitación manual"
+                        : "Habilitar gases arteriales manualmente (con comentario)"}
+                    </span>
+                  </button>
+
+                  {mostrarOverrideManual && (
+                    <div className="bg-sky-50 border border-sky-300 rounded-xl p-3 space-y-2">
+                      <label className="block text-[11px] font-black text-slate-800">
+                        Comentario médico obligatorio (por qué habilita gases arteriales sin el resultado de plaquetas sugerido):
+                      </label>
+                      <div className="flex flex-col sm:flex-row gap-2">
+                        <input
+                          type="text"
+                          value={motivoOverrideManual}
+                          onChange={(e) => setMotivoOverrideManual(e.target.value)}
+                          placeholder="Escriba la justificación clínica..."
+                          className="flex-1 bg-white border border-slate-300 rounded-xl px-3 py-1.5 text-xs font-semibold outline-none focus:ring-2 focus:ring-[#0057b8]"
+                        />
+                        <button
+                          type="button"
+                          disabled={guardandoOverride}
+                          onClick={handleAutorizarGasesManual}
+                          className="bg-emerald-600 hover:bg-emerald-500 disabled:opacity-60 text-white font-black px-3.5 py-1.5 rounded-xl text-xs cursor-pointer shrink-0"
+                        >
+                          {guardandoOverride ? "Guardando..." : "Confirmar y Habilitar"}
+                        </button>
+                      </div>
+                      {errorOverrideManual && (
+                        <p className="text-[11px] font-bold text-red-700">
+                          {errorOverrideManual}
+                        </p>
+                      )}
+                    </div>
+                  )}
                 </div>
               )}
             </div>

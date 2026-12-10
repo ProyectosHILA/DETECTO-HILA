@@ -1250,6 +1250,14 @@ export const BaseDatosPacientes: React.FC<BaseDatosPacientesProps> = ({
                           )}
                         </div>
                       )}
+                      {detalleActual.laboratorios?.autorizacionGasesArteriales?.habilitadoManual && (
+                        <div className="text-[11px] bg-white border border-sky-300 text-slate-800 rounded-lg px-2.5 py-1.5">
+                          <strong className="text-[#0057b8]">
+                            ✓ Gases arteriales habilitados manualmente por médico:
+                          </strong>{" "}
+                          {detalleActual.laboratorios.autorizacionGasesArteriales.motivo}
+                        </div>
+                      )}
                     </div>
                   )}
 

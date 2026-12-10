@@ -256,6 +256,7 @@ export const ModuloUrgencias: React.FC<ModuloUrgenciasProps> = ({
         <ModalListaLaboratoriosCups
           pacientes={[...pacientesActivos, ...pacientesCerrados]}
           pacienteInicialId={selectedId}
+          onActualizarPaciente={onActualizarPaciente}
           onCerrar={() => setMostrarListaCups(false)}
         />
       )}

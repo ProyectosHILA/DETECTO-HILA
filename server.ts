@@ -8,10 +8,12 @@ import {
   getFirestore,
   collection,
   doc,
+  getDoc,
   getDocs,
   query,
   where,
   runTransaction,
+  setDoc,
   deleteDoc,
 } from "firebase/firestore";
 import { GoogleGenAI, ThinkingLevel, Type } from "@google/genai";
@@ -65,9 +67,9 @@ async function generateWithFallback(
 ) {
   let lastErr: any;
   const attempts: Array<{ model: string; isFallback: boolean; waitMs: number }> = [
-    { model: primaryModel, isFallback: false, waitMs: 800 },
-    { model: primaryModel, isFallback: false, waitMs: 1200 },
-    { model: fallbackModel, isFallback: true, waitMs: 1000 },
+    { model: primaryModel, isFallback: false, waitMs: 400 },
+    { model: primaryModel, isFallback: false, waitMs: 700 },
+    { model: fallbackModel, isFallback: true, waitMs: 600 },
     { model: fallbackModel, isFallback: true, waitMs: 0 },
   ];
 
@@ -79,12 +81,7 @@ async function generateWithFallback(
     } catch (err: any) {
       lastErr = err;
       if (!isTransientGeminiError(err) || attempt.waitMs === 0) {
-        if (!isTransientGeminiError(err) && attempt.isFallback) {
-          throw err;
-        }
-        if (!isTransientGeminiError(err)) {
-          throw err;
-        }
+        throw err;
       }
       if (attempt.waitMs > 0) {
         await new Promise((r) => setTimeout(r, attempt.waitMs));
@@ -92,6 +89,24 @@ async function generateWithFallback(
     }
   }
   throw lastErr;
+}
+
+function safeParseModelJson(raw: string): any {
+  let clean = (raw || "").trim();
+  if (!clean) return {};
+  if (clean.startsWith("```")) {
+    clean = clean.replace(/^```(?:json)?\s*/i, "").replace(/```\s*$/, "").trim();
+  }
+  try {
+    return JSON.parse(clean);
+  } catch {
+    const firstBrace = clean.indexOf("{");
+    const lastBrace = clean.lastIndexOf("}");
+    if (firstBrace >= 0 && lastBrace > firstBrace) {
+      return JSON.parse(clean.slice(firstBrace, lastBrace + 1));
+    }
+    throw new Error("La respuesta del analizador no tuvo un formato estructurado válido.");
+  }
 }
 
 function formatFriendlyGeminiError(err: any, fallbackMsg: string): string {
@@ -999,12 +1014,12 @@ REGLAS CRÍTICAS DE SEGURIDAD DEL PACIENTE (OBLIGATORIAS):
         const aiResponse = await generateWithFallback(
           ai,
           "gemini-4-hydrogen",
-          "gemini-3.1-flash-lite",
+          "gemini-3.5-flash-lite",
           (model, isFallback) => ({
             model,
             contents: { parts: contentParts },
             config: {
-              ...(isFallback ? {} : { thinkingConfig: { thinkingLevel: ThinkingLevel.HIGH } }),
+              ...(isFallback ? {} : { thinkingConfig: { thinkingLevel: ThinkingLevel.LOW } }),
               systemInstruction,
               responseMimeType: "application/json",
               responseSchema,
@@ -1012,15 +1027,11 @@ REGLAS CRÍTICAS DE SEGURIDAD DEL PACIENTE (OBLIGATORIAS):
           })
         );
 
-        let rawText = (aiResponse.text || "").trim();
+        const rawText = (aiResponse.text || "").trim();
         if (!rawText) {
           throw new Error("El servicio de interpretación devolvió una respuesta vacía.");
         }
-
-        if (rawText.startsWith("```")) {
-          rawText = rawText.replace(/^```(?:json)?\s*/i, "").replace(/```$/, "").trim();
-        }
-        parsed = JSON.parse(rawText);
+        parsed = safeParseModelJson(rawText);
       } catch (geminiErr: any) {
         if (hasExtractedText && isTransientGeminiError(geminiErr)) {
           parsed = extractLabsFromTextStrict(String(extractedText));
@@ -1386,7 +1397,7 @@ RESTRICCIONES ESTRICTAS (OBLIGATORIAS):
         const aiResp = await generateWithFallback(
           ai,
           "gemini-4-hydrogen",
-          "gemini-3.1-flash-lite",
+          "gemini-3.5-flash-lite",
           (model, isFallback) => ({
             model,
             contents: `Audio/Texto dictado por el médico: "${textoCapturado}"`,
@@ -1399,11 +1410,7 @@ RESTRICCIONES ESTRICTAS (OBLIGATORIAS):
           })
         );
 
-        let rawJson = (aiResp.text || "").trim();
-        if (rawJson.startsWith("```")) {
-          rawJson = rawJson.replace(/^```(?:json)?\s*/i, "").replace(/```$/, "").trim();
-        }
-        parsed = rawJson ? JSON.parse(rawJson) : {};
+        parsed = safeParseModelJson(aiResp.text || "");
       } catch (voiceErr: any) {
         if (isTransientGeminiError(voiceErr)) {
           parsed = extractVoiceFromTextStrict(textoCapturado);
@@ -1622,7 +1629,7 @@ RESTRICCIONES ESTRICTAS (OBLIGATORIAS):
     }
   });
 
-  // API: Guardar foto de tira de gases (venosa / arterial) en disco del servidor
+  // API: Guardar foto de tira de gases (venosa / arterial) en Cloud Firestore (y caché en disco)
   app.post("/api/terapias/guardar-foto", async (req: Request, res: Response) => {
     try {
       const { pacienteId, tipo, imageBase64, mimeType, fileName } = req.body || {};
@@ -1631,15 +1638,27 @@ RESTRICCIONES ESTRICTAS (OBLIGATORIAS):
       }
 
       const safeTipo = tipo === "venosa" ? "venosa" : "arterial";
-      const safePacienteId = String(pacienteId || "pac")
-        .replace(/[^a-zA-Z0-9_-]/g, "")
-        .slice(0, 48) || "pac";
+      const safePacienteId =
+        String(pacienteId || "")
+          .replace(/[^a-zA-Z0-9_-]/g, "")
+          .slice(0, 120) || "pac";
 
-      const normalizedMime = String(mimeType || "image/jpeg").toLowerCase();
+      const rawMime = String(mimeType || "image/jpeg").toLowerCase();
+      const allowedMimes = ["image/jpeg", "image/png", "image/webp", "application/pdf"];
+      const normalizedMime = allowedMimes.includes(rawMime)
+        ? rawMime
+        : rawMime.includes("png")
+        ? "image/png"
+        : rawMime.includes("webp")
+        ? "image/webp"
+        : rawMime.includes("pdf")
+        ? "application/pdf"
+        : "image/jpeg";
+
       let ext = "jpg";
-      if (normalizedMime.includes("png")) ext = "png";
-      else if (normalizedMime.includes("webp")) ext = "webp";
-      else if (normalizedMime.includes("pdf")) ext = "pdf";
+      if (normalizedMime === "image/png") ext = "png";
+      else if (normalizedMime === "image/webp") ext = "webp";
+      else if (normalizedMime === "application/pdf") ext = "pdf";
 
       const cleanB64 = imageBase64.includes(",")
         ? imageBase64.slice(imageBase64.indexOf(",") + 1)
@@ -1649,24 +1668,81 @@ RESTRICCIONES ESTRICTAS (OBLIGATORIAS):
       if (buffer.length === 0) {
         return res.status(400).json({ error: "El archivo de imagen está vacío." });
       }
-      if (buffer.length > 15 * 1024 * 1024) {
-        return res.status(400).json({ error: "La imagen excede el límite de 15 MB." });
+      if (cleanB64.length > 945000) {
+        return res.status(400).json({
+          error:
+            "La imagen excede el tamaño máximo permitido para almacenamiento en la nube. Intente tomar la foto nuevamente o con menor resolución.",
+        });
       }
 
-      const uniqueName = `${safePacienteId}_${safeTipo}_${Date.now()}_${Math.random()
-        .toString(36)
-        .slice(2, 6)}.${ext}`;
+      const fotoId = `foto_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
+      const safeFileName =
+        String(fileName || `${fotoId}.${ext}`).trim().slice(0, 190) || `${fotoId}.${ext}`;
+
+      // Caché local opcional en disco
+      const uniqueName = `${safePacienteId}_${safeTipo}_${fotoId}.${ext}`;
       const destPath = path.join(uploadsGasesDir, uniqueName);
-      fs.writeFileSync(destPath, buffer);
+      try {
+        fs.writeFileSync(destPath, buffer);
+      } catch (diskErr) {
+        console.warn("Aviso guardando caché local de foto:", diskErr);
+      }
+
+      // Persistencia principal en Cloud Firestore para visibilidad inmediata en cualquier dispositivo / red
+      await setDoc(doc(db, PACIENTES_COLLECTION, safePacienteId, "fotosGases", fotoId), {
+        id: fotoId,
+        pacienteId: safePacienteId,
+        tipo: safeTipo,
+        mimeType: normalizedMime,
+        fileName: safeFileName,
+        dataBase64: cleanB64,
+        fechaCaptura: Date.now(),
+      });
 
       res.status(201).json({
-        url: `/uploads/gases/${uniqueName}`,
-        fileName: String(fileName || uniqueName).slice(0, 120),
+        id: fotoId,
+        url: `/api/terapias/foto/${safePacienteId}/${fotoId}`,
+        fileName: safeFileName,
         tipo: safeTipo,
       });
     } catch (err: any) {
-      console.error("Error guardando foto de gases en servidor:", err);
-      res.status(500).json({ error: "No se pudo guardar la foto en el servidor." });
+      console.error("Error guardando foto de gases en la nube:", err);
+      res.status(500).json({ error: "No se pudo guardar la foto en la base de datos en la nube." });
+    }
+  });
+
+  // API: Servir foto de tira de gases directamente desde Cloud Firestore
+  app.get("/api/terapias/foto/:pacienteId/:fotoId", async (req: Request, res: Response) => {
+    try {
+      const pacienteId = String(req.params.pacienteId || "");
+      const fotoId = String(req.params.fotoId || "");
+      const validId = /^[a-zA-Z0-9_-]{3,128}$/;
+
+      if (!validId.test(pacienteId) || !validId.test(fotoId)) {
+        return res.status(400).json({ error: "Identificador de fotografía inválido." });
+      }
+
+      const snap = await getDoc(doc(db, PACIENTES_COLLECTION, pacienteId, "fotosGases", fotoId));
+      if (!snap.exists()) {
+        return res.status(404).json({ error: "Fotografía no encontrada en la nube." });
+      }
+
+      const data = snap.data() as {
+        mimeType?: string;
+        dataBase64?: string;
+        fileName?: string;
+      };
+      if (!data?.dataBase64) {
+        return res.status(404).json({ error: "Contenido de imagen no disponible." });
+      }
+
+      const buffer = Buffer.from(data.dataBase64, "base64");
+      res.setHeader("Content-Type", data.mimeType || "image/jpeg");
+      res.setHeader("Cache-Control", "public, max-age=86400");
+      res.send(buffer);
+    } catch (err: any) {
+      console.error("Error consultando foto de gases desde Firestore:", err);
+      res.status(500).json({ error: "Error consultando la fotografía en la nube." });
     }
   });
 
@@ -1795,7 +1871,7 @@ REGLAS ESTRICTAS:
       const aiResp = await generateWithFallback(
         ai,
         "gemini-4-hydrogen",
-        "gemini-3.1-flash-lite",
+        "gemini-3.5-flash-lite",
         (model, isFallback) => ({
           model,
           contents: { parts: contentParts },
@@ -1808,11 +1884,7 @@ REGLAS ESTRICTAS:
         })
       );
 
-      let rawJson = (aiResp.text || "").trim();
-      if (rawJson.startsWith("```")) {
-        rawJson = rawJson.replace(/^```(?:json)?\s*/i, "").replace(/```$/, "").trim();
-      }
-      const parsed = rawJson ? JSON.parse(rawJson) : {};
+      const parsed = safeParseModelJson(aiResp.text || "");
 
       const cleanNum = (s: unknown) =>
         typeof s === "string" ? s.replace(/[^\d.,]/g, "").replace(",", ".") : "";

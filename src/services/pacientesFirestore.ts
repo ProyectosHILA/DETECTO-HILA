@@ -45,6 +45,41 @@ export function sanitizeForFirestore<T>(input: T): T {
   return input;
 }
 
+function clampStr(value: unknown, maxLen: number, fallback = ""): string {
+  const s = typeof value === "string" ? value : value == null ? fallback : String(value);
+  return s.length > maxLen ? s.slice(0, maxLen) : s;
+}
+
+function clampPacienteStrings(data: Partial<PacienteRegistro>): Partial<PacienteRegistro> {
+  const copy: Partial<PacienteRegistro> = { ...data };
+  if (copy.identificacionPaciente !== undefined)
+    copy.identificacionPaciente = clampStr(copy.identificacionPaciente, 128);
+  if (copy.nombre !== undefined) copy.nombre = clampStr(copy.nombre, 200);
+  if (copy.apellido !== undefined) copy.apellido = clampStr(copy.apellido, 200);
+  if (copy.edadAnos !== undefined) copy.edadAnos = clampStr(copy.edadAnos, 32);
+  if (copy.edadMeses !== undefined) copy.edadMeses = clampStr(copy.edadMeses, 32);
+  if (copy.categoriaTriageLabel !== undefined)
+    copy.categoriaTriageLabel = clampStr(copy.categoriaTriageLabel, 200);
+  if (copy.categoriaTriageValidadaLabel !== undefined)
+    copy.categoriaTriageValidadaLabel = clampStr(copy.categoriaTriageValidadaLabel, 200);
+  if (copy.autorTriage !== undefined) copy.autorTriage = clampStr(copy.autorTriage, 200);
+  if (copy.autorUrgencias !== undefined) copy.autorUrgencias = clampStr(copy.autorUrgencias, 200);
+  if (copy.autorDetecto !== undefined) copy.autorDetecto = clampStr(copy.autorDetecto, 200);
+  if (copy.diagnosticoTriage !== undefined)
+    copy.diagnosticoTriage = clampStr(copy.diagnosticoTriage, 4000);
+  if (copy.diagnosticoUrgencias !== undefined)
+    copy.diagnosticoUrgencias = clampStr(copy.diagnosticoUrgencias, 4000);
+  if (copy.diagnosticoDetecto !== undefined)
+    copy.diagnosticoDetecto = clampStr(copy.diagnosticoDetecto, 4000);
+  if (copy.motivoDescarte !== undefined)
+    copy.motivoDescarte = clampStr(copy.motivoDescarte, 2000);
+  if (copy.motivoCambioCategoria !== undefined)
+    copy.motivoCambioCategoria = clampStr(copy.motivoCambioCategoria, 2000);
+  if (copy.motivoCierreAnticipado !== undefined)
+    copy.motivoCierreAnticipado = clampStr(copy.motivoCierreAnticipado, 2000);
+  return copy;
+}
+
 function buildPacientesQuery() {
   return query(
     collection(db, PACIENTES_COLLECTION),
@@ -236,23 +271,24 @@ export async function crearPacienteFirestore(
 
       const codigo = `HILA-2026-${nextSeq.toString().padStart(3, "0")}`;
 
+      const clamped = clampPacienteStrings(payload);
       const record: PacienteRegistro = sanitizeForFirestore({
         id,
         codigo,
         identificacionPaciente:
-          payload.identificacionPaciente?.trim() || "Sin identificación",
-        nombre: payload.nombre?.trim() || "",
-        apellido: payload.apellido?.trim() || "",
-        edadAnos: payload.edadAnos?.trim() || "",
-        edadMeses: payload.edadMeses?.trim() || "",
-        vitalesIngreso: payload.vitalesIngreso || {},
+          clamped.identificacionPaciente?.trim() || "Sin identificación",
+        nombre: clamped.nombre?.trim() || "",
+        apellido: clamped.apellido?.trim() || "",
+        edadAnos: clamped.edadAnos?.trim() || "",
+        edadMeses: clamped.edadMeses?.trim() || "",
+        vitalesIngreso: clamped.vitalesIngreso || {},
         fechaCreacion: now,
-        faseActual: payload.faseActual || 1,
-        estado: payload.estado || "en_triage",
-        fase1Completada: Boolean(payload.fase1Completada),
-        fase2Completada: Boolean(payload.fase2Completada),
-        fase3Completada: Boolean(payload.fase3Completada),
-        criteriosTamizaje: payload.criteriosTamizaje || [
+        faseActual: clamped.faseActual || 1,
+        estado: clamped.estado || "en_triage",
+        fase1Completada: Boolean(clamped.fase1Completada),
+        fase2Completada: Boolean(clamped.fase2Completada),
+        fase3Completada: Boolean(clamped.fase3Completada),
+        criteriosTamizaje: clamped.criteriosTamizaje || [
           false,
           false,
           false,
@@ -262,35 +298,35 @@ export async function crearPacienteFirestore(
           false,
           false,
         ],
-        puntajeTamizaje: payload.puntajeTamizaje ?? 0,
-        categoriaTriage: payload.categoriaTriage || 1,
+        puntajeTamizaje: clamped.puntajeTamizaje ?? 0,
+        categoriaTriage: clamped.categoriaTriage || 1,
         categoriaTriageLabel:
-          payload.categoriaTriageLabel || "BAJA POSIBILIDAD DE SEPSIS",
-        diagnosticoTriage: payload.diagnosticoTriage || "",
-        autorTriage: payload.autorTriage || "Triage",
-        diagnosticoUrgencias: payload.diagnosticoUrgencias || "",
-        autorUrgencias: payload.autorUrgencias || "",
-        diagnosticoDetecto: payload.diagnosticoDetecto || "",
-        autorDetecto: payload.autorDetecto || "",
-        tiempoFase1Segundos: payload.tiempoFase1Segundos || 0,
-        tiempoFase2Segundos: payload.tiempoFase2Segundos || 0,
-        tiempoFase3Segundos: payload.tiempoFase3Segundos || 0,
-        tiempoTotalSegundos: payload.tiempoTotalSegundos || 0,
-        timestampInicio: payload.timestampInicio || now,
-        timestampPasoFase2: payload.timestampPasoFase2,
-        timestampPasoFase3: payload.timestampPasoFase3,
-        timestampFinalizado: payload.timestampFinalizado,
-        aplicaSepsis: payload.aplicaSepsis,
-        aprobadoUrgencias: payload.aprobadoUrgencias,
-        motivoDescarte: payload.motivoDescarte,
-        formularioEquipoSepsis: payload.formularioEquipoSepsis,
-        categoriaTriageValidada: payload.categoriaTriageValidada,
-        categoriaTriageValidadaLabel: payload.categoriaTriageValidadaLabel,
-        motivoCambioCategoria: payload.motivoCambioCategoria,
-        reportadoADetecto: Boolean(payload.reportadoADetecto),
-        habilitadoCierreAnticipado: Boolean(payload.habilitadoCierreAnticipado),
-        motivoCierreAnticipado: payload.motivoCierreAnticipado,
-        estadosModulos: payload.estadosModulos || {
+          clamped.categoriaTriageLabel || "BAJA POSIBILIDAD DE SEPSIS",
+        diagnosticoTriage: clamped.diagnosticoTriage || "",
+        autorTriage: clamped.autorTriage || "Triage",
+        diagnosticoUrgencias: clamped.diagnosticoUrgencias || "",
+        autorUrgencias: clamped.autorUrgencias || "",
+        diagnosticoDetecto: clamped.diagnosticoDetecto || "",
+        autorDetecto: clamped.autorDetecto || "",
+        tiempoFase1Segundos: clamped.tiempoFase1Segundos || 0,
+        tiempoFase2Segundos: clamped.tiempoFase2Segundos || 0,
+        tiempoFase3Segundos: clamped.tiempoFase3Segundos || 0,
+        tiempoTotalSegundos: clamped.tiempoTotalSegundos || 0,
+        timestampInicio: clamped.timestampInicio || now,
+        timestampPasoFase2: clamped.timestampPasoFase2,
+        timestampPasoFase3: clamped.timestampPasoFase3,
+        timestampFinalizado: clamped.timestampFinalizado,
+        aplicaSepsis: clamped.aplicaSepsis,
+        aprobadoUrgencias: clamped.aprobadoUrgencias,
+        motivoDescarte: clamped.motivoDescarte,
+        formularioEquipoSepsis: clamped.formularioEquipoSepsis,
+        categoriaTriageValidada: clamped.categoriaTriageValidada,
+        categoriaTriageValidadaLabel: clamped.categoriaTriageValidadaLabel,
+        motivoCambioCategoria: clamped.motivoCambioCategoria,
+        reportadoADetecto: Boolean(clamped.reportadoADetecto),
+        habilitadoCierreAnticipado: Boolean(clamped.habilitadoCierreAnticipado),
+        motivoCierreAnticipado: clamped.motivoCierreAnticipado,
+        estadosModulos: clamped.estadosModulos || {
           fase1Validada: false,
           checklist1Completado: false,
           laboratoriosCompletado: false,
@@ -298,12 +334,12 @@ export async function crearPacienteFirestore(
           vasopresoresCompletado: false,
           terapiasCompletado: false,
         },
-        tiemposSubmodulos: payload.tiemposSubmodulos || {},
-        laboratorios: payload.laboratorios || {},
-        anexo2Data: payload.anexo2Data || {},
-        anexo3Data: payload.anexo3Data || {},
-        anexo4Data: payload.anexo4Data || {},
-        vasopresoresData: payload.vasopresoresData || {},
+        tiemposSubmodulos: clamped.tiemposSubmodulos || {},
+        laboratorios: clamped.laboratorios || {},
+        anexo2Data: clamped.anexo2Data || {},
+        anexo3Data: clamped.anexo3Data || {},
+        anexo4Data: clamped.anexo4Data || {},
+        vasopresoresData: clamped.vasopresoresData || {},
       });
 
       tx.set(counterRef, { lastSeq: nextSeq });
@@ -351,12 +387,20 @@ export async function actualizarPacienteFirestore(
           }
         : current.tiemposSubmodulos;
 
-      const cleanPatch = sanitizeForFirestore({ ...patch });
+      const cleanPatch = sanitizeForFirestore(clampPacienteStrings({ ...patch }));
       delete (cleanPatch as any).diasRestantes;
+
+      const mergedLaboratorios = cleanPatch.laboratorios
+        ? {
+            ...(current.laboratorios || {}),
+            ...cleanPatch.laboratorios,
+          }
+        : current.laboratorios;
 
       const merged: PacienteRegistro = sanitizeForFirestore({
         ...current,
         ...cleanPatch,
+        laboratorios: mergedLaboratorios,
         estadosModulos: mergedEstados,
         tiemposSubmodulos: mergedTiemposSub,
         id: current.id,
@@ -400,6 +444,12 @@ export async function restaurarPacienteFirestore(id: string): Promise<void> {
 export async function purgarPacienteFirestore(id: string): Promise<void> {
   const pacRef = doc(db, PACIENTES_COLLECTION, id);
   try {
+    const fotosSnap = await getDocs(
+      query(collection(db, PACIENTES_COLLECTION, id, "fotosGases"), where("pacienteId", "==", id))
+    );
+    for (const fDoc of fotosSnap.docs) {
+      await deleteDoc(fDoc.ref);
+    }
     await deleteDoc(pacRef);
   } catch (error) {
     handleFirestoreError(error, OperationType.DELETE, `${PACIENTES_COLLECTION}/${id}`);

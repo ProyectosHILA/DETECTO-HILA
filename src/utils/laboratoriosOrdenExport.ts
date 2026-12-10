@@ -19,9 +19,18 @@ const LABELS_CATEGORIA: Record<1 | 2 | 3, string> = {
   3: "ALERTA CHOQUE SÉPTICO / DOM (Cat 3)",
 };
 
+export type GrupoOrdenHosvital = "laboratorios" | "terapias" | "todos";
+
+export const IDS_ITEMS_TERAPIAS = new Set<string>([
+  "lactatoSerico",
+  "gasesPaFiO2",
+  "spFiO2",
+]);
+
 export function construirListaLaboratoriosPorCaso(
   categoria: 1 | 2 | 3,
-  labs?: LaboratoriosDOMData
+  labs?: LaboratoriosDOMData,
+  grupo: GrupoOrdenHosvital = "todos"
 ): FilaOrdenLaboratorio[] {
   const data = labs || {};
   const metaDOM =
@@ -317,6 +326,12 @@ export function construirListaLaboratoriosPorCaso(
     );
   }
 
+  if (grupo === "terapias") {
+    return filas.filter((f) => IDS_ITEMS_TERAPIAS.has(f.id));
+  }
+  if (grupo === "laboratorios") {
+    return filas.filter((f) => !IDS_ITEMS_TERAPIAS.has(f.id));
+  }
   return filas;
 }
 
@@ -411,7 +426,13 @@ export async function copiarListaLaboratoriosTabla(
 
 export function exportarListaLaboratoriosExcelPlano(
   filas: FilaOrdenLaboratorio[],
-  meta: { codigo?: string; paciente?: string; identificacion?: string; categoria: 1 | 2 | 3 },
+  meta: {
+    codigo?: string;
+    paciente?: string;
+    identificacion?: string;
+    categoria: 1 | 2 | 3;
+    grupo?: GrupoOrdenHosvital;
+  },
   pacienteObj?: PacienteRegistro | null
 ): void {
   const plano = filas.map((f, index) => ({
@@ -429,11 +450,13 @@ export function exportarListaLaboratoriosExcelPlano(
     "Estado / Resultado": f.resultadoEstado,
   }));
 
+  const esTerapias = meta.grupo === "terapias";
   const ws = XLSX.utils.json_to_sheet(plano);
   const wb = XLSX.utils.book_new();
-  XLSX.utils.book_append_sheet(wb, ws, "Laboratorios_CUPS");
+  XLSX.utils.book_append_sheet(wb, ws, esTerapias ? "Terapias_CUPS" : "Laboratorios_CUPS");
 
   const sufijo = (meta.codigo || "Caso").replace(/[^a-zA-Z0-9_-]/g, "_");
   const fecha = new Date().toISOString().split("T")[0];
-  XLSX.writeFile(wb, `Lista_Laboratorios_CUPS_${sufijo}_${fecha}.xlsx`);
+  const prefijo = esTerapias ? "Lista_Terapias_CUPS" : "Lista_Laboratorios_CUPS";
+  XLSX.writeFile(wb, `${prefijo}_${sufijo}_${fecha}.xlsx`);
 }

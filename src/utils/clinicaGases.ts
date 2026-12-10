@@ -1,4 +1,4 @@
-import { ParaclinicoEntry, VasopresoresData } from "../types";
+import { LaboratoriosDOMData, ParaclinicoEntry, VasopresoresData } from "../types";
 
 export interface EvaluacionPlaquetasResult {
   tieneHemograma: boolean;
@@ -6,6 +6,9 @@ export interface EvaluacionPlaquetasResult {
   plaquetas: number | null;
   plaquetasFormateadas: string;
   estado: "sin_hemograma" | "sin_plaquetas" | "adecuadas" | "trombocitopenia";
+  habilitadoPorPlaquetas: boolean;
+  habilitadoManual: boolean;
+  motivoHabilitacionManual: string;
   gasesArterialesHabilitados: boolean;
 }
 
@@ -33,10 +36,15 @@ function parseNumeroPlaquetas(rawNum: string, unidadExtra?: string): number | nu
 }
 
 export function evaluarPlaquetasHemograma(
-  hemograma?: ParaclinicoEntry
+  hemograma?: ParaclinicoEntry,
+  autorizacionManual?: LaboratoriosDOMData["autorizacionGasesArteriales"]
 ): EvaluacionPlaquetasResult {
   const texto = (hemograma?.valor || "").trim();
   const tieneHemograma = Boolean(hemograma?.checked || texto.length > 0);
+  const motivoManual = (autorizacionManual?.motivo || "").trim();
+  const habilitadoManual = Boolean(
+    autorizacionManual?.habilitadoManual && motivoManual.length > 0
+  );
 
   if (!tieneHemograma || !texto) {
     return {
@@ -45,7 +53,10 @@ export function evaluarPlaquetasHemograma(
       plaquetas: null,
       plaquetasFormateadas: "",
       estado: "sin_hemograma",
-      gasesArterialesHabilitados: false,
+      habilitadoPorPlaquetas: false,
+      habilitadoManual,
+      motivoHabilitacionManual: motivoManual,
+      gasesArterialesHabilitados: habilitadoManual,
     };
   }
 
@@ -77,12 +88,16 @@ export function evaluarPlaquetasHemograma(
       plaquetas: null,
       plaquetasFormateadas: "",
       estado: "sin_plaquetas",
-      gasesArterialesHabilitados: false,
+      habilitadoPorPlaquetas: false,
+      habilitadoManual,
+      motivoHabilitacionManual: motivoManual,
+      gasesArterialesHabilitados: habilitadoManual,
     };
   }
 
   const plaquetasFormateadas = plaquetas.toLocaleString("es-CO");
   const estado = plaquetas >= 50000 ? "adecuadas" : "trombocitopenia";
+  const habilitadoPorPlaquetas = estado === "adecuadas";
 
   return {
     tieneHemograma: true,
@@ -90,7 +105,10 @@ export function evaluarPlaquetasHemograma(
     plaquetas,
     plaquetasFormateadas,
     estado,
-    gasesArterialesHabilitados: true,
+    habilitadoPorPlaquetas,
+    habilitadoManual,
+    motivoHabilitacionManual: motivoManual,
+    gasesArterialesHabilitados: habilitadoPorPlaquetas || habilitadoManual,
   };
 }
 
@@ -278,67 +296,22 @@ export function calcularOrdenVasopresorPorPeso(
       ? "Vía Intraósea"
       : "Vena Periférica (Inicio Temprano)";
 
-  const horaFinal = data.horaInicio || horaIngresoDefault || "Inmediato";
-
-  const lineasOrden: string[] = [
-    "============================================================",
-    "ORDEN MÉDICA — INFUSIÓN DE VASOPRESORES (PROTOCOLO DETECTO)",
-    "============================================================",
-    `Conducta: ${
-      data.iniciado === "pendiente_respuesta_bolo"
-        ? "En observación post 1er bolo (10 ml/kg) — orden de respaldo lista"
-        : "INICIAR INFUSIÓN CONTINUA DE VASOPRESOR"
-    }`,
-    `Hora de orden / inicio: ${horaFinal}`,
-    `Peso del paciente: ${pesoValido ? `${pesoNum} kg` : "SIN DEFINIR"} | SC estimada: ${
-      superficieCorporal ? `${superficieCorporal} m²` : "—"
-    }`,
-    "------------------------------------------------------------",
-    `1. MEDICAMENTO: ${nombreMed}`,
-    `   Vía de administración: ${viaTexto}`,
-    `   Método de dilución: ${
-      metodoActivo === "metodo_a"
-        ? "MÉTODO A — Concentración fija (1 mg en 50 cc = 20 mcg/ml)"
-        : `MÉTODO B — Fórmula por peso (0.3 × ${pesoValido ? pesoNum : "__"} kg = ${
-            mgTotales || "__"
-          } mg en 500 cc)`
-    }`,
-    `   Preparación exacta: Tomar ${
-      ccAmpolla ? `${ccAmpolla} ml (${mgTotales} mg)` : "___ ml"
-    }${ampollasRequeridas ? ` [${ampollasRequeridas}]` : ""} y aforar hasta ${volumenTotalCc} cc de ${diluyenteActivo}.`,
-    `   Dosis ordenada: ${dosisValida ? `${dosisNum} mcg/kg/min` : "___ mcg/kg/min"} (rango titulación 0.05 – 2 mcg/kg/min).`,
-    `   Velocidad de bomba de infusión: ${
-      velocidadMlHr ? `${velocidadMlHr} cc/hr` : "___ cc/hr"
-    }${concentracionMcgMl ? ` (Concentración final: ${concentracionMcgMl} mcg/ml)` : ""}.`,
-  ];
-
-  if (data.considerarHidrocortisona || requiereHidrocortisonaPorDosis) {
-    lineasOrden.push(
-      `2. HIDROCORTISONA (100 mg/m²/día): Administrar ${
-        hidrocortisonaDosisC6hMg
-          ? `${hidrocortisonaDosisC6hMg} mg IV cada 6 horas (Total día: ${hidrocortisonaDiaMg} mg/día para SC ${superficieCorporal} m²)`
-          : "100 mg/m²/día dividido cada 6 horas IV"
-      }.`
-    );
-  }
-
-  if (data.segundoVasoactivoAccesoCentral || requiereHidrocortisonaPorDosis) {
-    lineasOrden.push(
-      `3. SOPORTE ADICIONAL: Evaluar inicio de 2º vasoactivo y canalización de acceso venoso central + notificación prioritaria a UCIP.`
-    );
-  }
-
-  lineasOrden.push(
-    `4. MONITOREO: Control estricto de TA, FC, SatO2, perfusión capilar y sitio de venopunción cada 15 minutos; titular según metas hemodinámicas por edad.`
+  const filasOrden = generarFilasOrdenVasopresores(
+    data.medicamento || "",
+    metodoActivo,
+    pesoValido ? String(pesoNum) : ""
   );
 
-  if (data.observaciones?.trim()) {
-    lineasOrden.push(`5. OBSERVACIONES CLÍNICAS: ${data.observaciones.trim()}`);
-  }
-
-  lineasOrden.push(
-    `Médico que ordena / Responsable: ${data.responsable?.trim() || "Por firmar"}`
-  );
+  const ordenMedicaTexto =
+    filasOrden.length > 0
+      ? [
+          "Medicamento\tPreparación\tDiluyente\tVelocidad",
+          ...filasOrden.map(
+            (r) =>
+              `${r.medicamento}\t${r.preparacion}\t${r.diluyente}\t${r.velocidad}`
+          ),
+        ].join("\n")
+      : "";
 
   return {
     pesoValido,
@@ -358,6 +331,54 @@ export function calcularOrdenVasopresorPorPeso(
     hidrocortisonaDosisC6hMg,
     requiereHidrocortisonaPorDosis,
     alertas,
-    ordenMedicaTexto: lineasOrden.join("\n"),
+    ordenMedicaTexto,
   };
+}
+
+export interface FilaOrdenVasopresor {
+  medicamento: string;
+  preparacion: string;
+  diluyente: string;
+  velocidad: string;
+}
+
+export function generarFilasOrdenVasopresores(
+  medicamento: VasopresoresData["medicamento"],
+  metodo: "metodo_a" | "metodo_b" | "",
+  pesoStr: string
+): FilaOrdenVasopresor[] {
+  if (!medicamento) return [];
+  const pesoNum = parseFloat(String(pesoStr || "").replace(",", "."));
+  const pesoValido = !Number.isNaN(pesoNum) && pesoNum > 0;
+  const metodoActivo: "metodo_a" | "metodo_b" =
+    metodo === "metodo_b" ? "metodo_b" : "metodo_a";
+
+  const mgMetodoB = pesoValido ? (0.3 * pesoNum).toFixed(2) : "___";
+  const mlHrMetodoA = pesoValido ? (0.3 * pesoNum).toFixed(2) : "";
+
+  const meds =
+    medicamento === "ambos"
+      ? ["Adrenalina", "Noradrenalina"]
+      : medicamento === "noradrenalina"
+      ? ["Noradrenalina"]
+      : ["Adrenalina"];
+
+  return meds.map((nombre) => {
+    if (metodoActivo === "metodo_b") {
+      return {
+        medicamento: nombre,
+        preparacion: `0.3 × ${pesoValido ? pesoNum : "___"} kg = ${mgMetodoB} mg/500cc`,
+        diluyente: "SSN 0.9% o DAD 5%",
+        velocidad: "10 cc/hr = 0.1 mcg/kg/min",
+      };
+    }
+    return {
+      medicamento: nombre,
+      preparacion: "1 mg en 50 cc",
+      diluyente: "SSN 0.9% o DAD 5%",
+      velocidad: `0.1 mcg/kg/min = 0.3 ml/kg/hr${
+        pesoValido ? ` (${mlHrMetodoA} ml/hr)` : ""
+      }`,
+    };
+  });
 }

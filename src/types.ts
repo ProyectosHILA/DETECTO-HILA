@@ -309,6 +309,12 @@ export interface LaboratoriosDOMData {
     fechaHora?: string;
   };
   fotosGases?: FotoGasClinico[];
+  autorizacionGasesArteriales?: {
+    habilitadoManual?: boolean;
+    motivo?: string;
+    fechaHora?: string;
+    medico?: string;
+  };
   hemocultivosA3?: {
     tomado?: boolean;
     fechaHora?: string;

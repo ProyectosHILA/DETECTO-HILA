@@ -18,6 +18,7 @@ import {
   TestTube2,
   Wind,
   X,
+  ShieldCheck,
 } from "lucide-react";
 
 interface FormularioLaboratoriosProps {
@@ -36,7 +37,10 @@ export const FormularioLaboratorios: React.FC<FormularioLaboratoriosProps> = ({
   onAbrirListaCups,
 }) => {
   const [fotoAmpliada, setFotoAmpliada] = useState<FotoGasClinico | null>(null);
-  const evalPlaquetas = evaluarPlaquetasHemograma(data.hemograma);
+  const evalPlaquetas = evaluarPlaquetasHemograma(
+    data.hemograma,
+    data.autorizacionGasesArteriales
+  );
   const updateEntry = (
     key:
       | "hemograma"
@@ -187,10 +191,24 @@ export const FormularioLaboratorios: React.FC<FormularioLaboratoriosProps> = ({
                 <Lock className="w-4 h-4 text-amber-700 shrink-0 mt-0.5" />
                 <div className="text-[11px] leading-snug">
                   <span className="font-black block">
-                    Gases arteriales en espera de Hemograma completo
+                    Gases arteriales en espera de Hemograma completo (≥ 50.000/µL)
                   </span>
                   <span className="font-semibold text-amber-900">
-                    Una vez se consiga el resultado de plaquetas en el Hemograma completo, se habilitarán los gases arteriales en Terapias.
+                    Una vez se consiga el resultado de plaquetas sugerido o se habilite manualmente en Terapias con comentario médico, se activará el registro de gases arteriales.
+                  </span>
+                </div>
+              </div>
+            )}
+
+            {evalPlaquetas.habilitadoManual && !evalPlaquetas.habilitadoPorPlaquetas && (
+              <div className="mt-2 bg-sky-50 border border-[#0057b8] text-slate-900 rounded-xl px-3 py-2 flex items-start gap-2">
+                <ShieldCheck className="w-4 h-4 text-[#0057b8] shrink-0 mt-0.5" />
+                <div className="text-[11px] leading-snug">
+                  <span className="font-black text-[#0057b8] block">
+                    ✓ Gases arteriales habilitados manualmente por médico
+                  </span>
+                  <span className="font-semibold text-slate-800">
+                    Motivo: {evalPlaquetas.motivoHabilitacionManual}
                   </span>
                 </div>
               </div>

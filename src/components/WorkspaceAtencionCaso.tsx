@@ -37,6 +37,7 @@ import {
   Syringe,
   Table2,
   Wind,
+  HeartPulse,
 } from "lucide-react";
 
 interface WorkspaceAtencionCasoProps {
@@ -84,7 +85,9 @@ export const WorkspaceAtencionCaso: React.FC<WorkspaceAtencionCasoProps> = ({
   const [moduloAbierto, setModuloAbierto] = useState<
     null | "fase1" | "checklist1" | "laboratorios" | "anexo" | "vasopresores"
   >(null);
-  const [mostrarListaCups, setMostrarListaCups] = useState<boolean>(false);
+  const [tabModalHosvital, setTabModalHosvital] = useState<
+    null | "laboratorios" | "terapias"
+  >(null);
 
   // Live timers
   const [ahora, setAhora] = useState<number>(Date.now());
@@ -515,8 +518,37 @@ export const WorkspaceAtencionCaso: React.FC<WorkspaceAtencionCasoProps> = ({
     dirtyFlagsRef.current.laboratorios = false;
     lastSnapshotsRef.current.laboratorios = JSON.stringify(labsData || {});
 
+    const labPayload = { ...labsData };
+    delete labPayload.fotosGases;
+    delete labPayload.autorizacionGasesArteriales;
+    if (
+      labPayload.lactatoSerico &&
+      !labPayload.lactatoSerico.checked &&
+      !labPayload.lactatoSerico.valor?.trim()
+    ) {
+      delete labPayload.lactatoSerico;
+    }
+    if (
+      labPayload.gasesPaFiO2 &&
+      !labPayload.gasesPaFiO2.checked &&
+      !labPayload.gasesPaFiO2.pao2?.trim() &&
+      !labPayload.gasesPaFiO2.fio2?.trim() &&
+      !labPayload.gasesPaFiO2.resultado?.trim()
+    ) {
+      delete labPayload.gasesPaFiO2;
+    }
+    if (
+      labPayload.spFiO2 &&
+      !labPayload.spFiO2.checked &&
+      !labPayload.spFiO2.spo2?.trim() &&
+      !labPayload.spFiO2.fio2?.trim() &&
+      !labPayload.spFiO2.resultado?.trim()
+    ) {
+      delete labPayload.spFiO2;
+    }
+
     await onActualizarPaciente({
-      laboratorios: labsData,
+      laboratorios: labPayload,
       tiempoFase2Segundos: modoFase === "fase2" ? segsFaseActual : paciente.tiempoFase2Segundos,
       tiempoFase3Segundos: modoFase === "fase3" ? segsFaseActual : paciente.tiempoFase3Segundos,
       estadosModulos: {
@@ -737,15 +769,6 @@ export const WorkspaceAtencionCaso: React.FC<WorkspaceAtencionCasoProps> = ({
         </button>
 
         <div className="flex flex-wrap items-center gap-2">
-          <button
-            type="button"
-            onClick={() => setMostrarListaCups(true)}
-            className="bg-[#0b4d6c] hover:bg-teal-800 text-white px-3.5 py-1.5 rounded-xl text-xs font-black flex items-center gap-1.5 shadow-sm cursor-pointer transition-colors"
-          >
-            <Table2 className="w-4 h-4 text-teal-300" />
-            <span>Lista Labs / CUPS (Copiar / Excel)</span>
-          </button>
-
           {paciente.reportadoADetecto && (
             <span className="text-[11px] font-black bg-purple-100 text-purple-900 px-3 py-1 rounded-full border border-purple-300">
               ✓ Reportado a DETECTO
@@ -976,6 +999,49 @@ export const WorkspaceAtencionCaso: React.FC<WorkspaceAtencionCasoProps> = ({
               <span className="px-2 py-0.5 rounded bg-amber-200 text-amber-950 border border-amber-400">Amarillo: Validar Triage</span>
               <span className="px-2 py-0.5 rounded bg-rose-100 text-rose-900 border border-rose-300">Rojo clarito: Pendiente</span>
               <span className="px-2 py-0.5 rounded bg-emerald-600 text-white">Verde: Completado</span>
+            </div>
+          </div>
+
+          {/* SECCIÓN PARA ORDENAR EN HOSVITAL: TERAPIAS Y LABORATORIOS */}
+          <div className="bg-[#0057b8] rounded-2xl p-4 sm:p-5 text-white shadow-md space-y-3">
+            <div>
+              <h3 className="text-sm sm:text-base font-black uppercase tracking-wide flex items-center gap-2">
+                <Table2 className="w-4 h-4 text-sky-200 shrink-0" />
+                <span>Para ordenar en Hosvital</span>
+              </h3>
+              <p className="text-xs text-sky-100 mt-0.5 font-medium">
+                Acceso al listado separado de terapias (muestras venosas/arteriales) y procedimientos de laboratorio.
+              </p>
+            </div>
+
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+              <button
+                type="button"
+                onClick={() => setTabModalHosvital("terapias")}
+                className="bg-white hover:bg-sky-50 text-slate-900 rounded-xl px-4 py-3.5 shadow-sm border border-white/80 flex flex-col items-center justify-center text-center gap-1 transition-all hover:-translate-y-0.5 cursor-pointer"
+              >
+                <HeartPulse className="w-5 h-5 text-[#0057b8]" />
+                <span className="text-sm font-black uppercase tracking-wide text-slate-950">
+                  TERAPIAS
+                </span>
+                <span className="text-xs font-medium text-slate-500">
+                  Listado de terapias
+                </span>
+              </button>
+
+              <button
+                type="button"
+                onClick={() => setTabModalHosvital("laboratorios")}
+                className="bg-white hover:bg-sky-50 text-slate-900 rounded-xl px-4 py-3.5 shadow-sm border border-white/80 flex flex-col items-center justify-center text-center gap-1 transition-all hover:-translate-y-0.5 cursor-pointer"
+              >
+                <ClipboardList className="w-5 h-5 text-[#0057b8]" />
+                <span className="text-sm font-black uppercase tracking-wide text-slate-950">
+                  LABORATORIOS
+                </span>
+                <span className="text-xs font-medium text-slate-500">
+                  Procedimientos y servicios de laboratorio
+                </span>
+              </button>
             </div>
           </div>
 
@@ -1699,7 +1765,7 @@ export const WorkspaceAtencionCaso: React.FC<WorkspaceAtencionCasoProps> = ({
           <FormularioLaboratorios
             data={labsData}
             categoriaValidada={categoriaValidada}
-            onAbrirListaCups={() => setMostrarListaCups(true)}
+            onAbrirListaCups={() => setTabModalHosvital("laboratorios")}
             onChange={(updated) => {
               dirtyFlagsRef.current.laboratorios = true;
               setLabsData(updated);
@@ -1815,12 +1881,22 @@ export const WorkspaceAtencionCaso: React.FC<WorkspaceAtencionCasoProps> = ({
         </div>
       )}
 
-      {/* MODAL LISTA DE LABORATORIOS Y EXÁMENES CON COLUMNA CUPS */}
-      {mostrarListaCups && (
+      {/* MODAL PARA ORDENAR EN HOSVITAL (TERAPIAS Y LABORATORIOS CON CUPS) */}
+      {tabModalHosvital && (
         <ModalListaLaboratoriosCups
           pacientes={[paciente]}
           pacienteInicialId={paciente.id}
-          onCerrar={() => setMostrarListaCups(false)}
+          tabInicial={tabModalHosvital}
+          onActualizarPaciente={async (_id, patch) => {
+            if (patch.laboratorios) {
+              setLabsData((prev) => ({
+                ...prev,
+                ...(patch.laboratorios || {}),
+              }));
+            }
+            await onActualizarPaciente(patch);
+          }}
+          onCerrar={() => setTabModalHosvital(null)}
         />
       )}
     </div>

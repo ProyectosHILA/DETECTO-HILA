@@ -27,7 +27,7 @@ import {
   restaurarPacienteFirestore,
   purgarPacienteFirestore,
 } from "./services/pacientesFirestore";
-import { CheckCircle2, Volume2, VolumeX } from "lucide-react";
+import { AlertTriangle, CheckCircle2, Volume2, VolumeX } from "lucide-react";
 
 export default function App() {
   // Session & Auth State: starts with NO active session (initial cards page)
@@ -67,35 +67,44 @@ export default function App() {
 
   // Edit Modal State (Super Usuario)
   const [pacienteParaEditar, setPacienteParaEditar] = useState<PacienteRegistro | null>(null);
+  const [errorSincronizacion, setErrorSincronizacion] = useState<string | null>(null);
 
   // Real-time Cloud Firestore Sync across ALL devices & networks
   useEffect(() => {
-    const unsubscribe = subscribePacientesRealtime((allDocs) => {
-      const { activos, papelera: papList, alertas: newAlertas } = splitActivosYPapelera(allDocs);
+    const unsubscribe = subscribePacientesRealtime(
+      (allDocs) => {
+        setErrorSincronizacion(null);
+        const { activos, papelera: papList, alertas: newAlertas } = splitActivosYPapelera(allDocs);
 
-      setPacientes(activos);
-      setPapelera(papList);
+        setPacientes(activos);
+        setPapelera(papList);
 
-      const hayCasosActivos = activos.some(
-        (p) => !p.fase3Completada && p.estado !== "completado" && p.estado !== "descartado"
-      );
+        const hayCasosActivos = activos.some(
+          (p) => !p.fase3Completada && p.estado !== "completado" && p.estado !== "descartado"
+        );
 
-      // SONIDO CONSTANTE EN TODOS LOS PERFILES MIENTRAS HAYA CASOS SIN CERRAR:
-      if (hayCasosActivos || newAlertas.urgencias.cantidad > 0) {
-        if (!alarmaSilenciadaRef.current) {
-          audioAlert.startLoopSonidoTriage();
+        // SONIDO CONSTANTE EN TODOS LOS PERFILES MIENTRAS HAYA CASOS SIN CERRAR:
+        if (hayCasosActivos || newAlertas.urgencias.cantidad > 0) {
+          if (!alarmaSilenciadaRef.current) {
+            audioAlert.startLoopSonidoTriage();
+          }
+        } else {
+          audioAlert.stopLoopSonidoTriage();
         }
-      } else {
-        audioAlert.stopLoopSonidoTriage();
-      }
 
-      // RINGTONE CHECK: Si un nuevo paciente llegó a Fase 3, sonar ringtone
-      if (newAlertas.detecto.cantidad > prevPendientesDetectoRef.current) {
-        audioAlert.playRingtoneFase3();
+        // RINGTONE CHECK: Si un nuevo paciente llegó a Fase 3, sonar ringtone
+        if (newAlertas.detecto.cantidad > prevPendientesDetectoRef.current) {
+          audioAlert.playRingtoneFase3();
+        }
+        prevPendientesDetectoRef.current = newAlertas.detecto.cantidad;
+        setAlertas(newAlertas);
+      },
+      () => {
+        setErrorSincronizacion(
+          "Sin conexión con la base de datos en la nube. Verifique su internet para sincronizar en tiempo real entre dispositivos."
+        );
       }
-      prevPendientesDetectoRef.current = newAlertas.detecto.cantidad;
-      setAlertas(newAlertas);
-    });
+    );
 
     return () => unsubscribe();
   }, []);
@@ -495,6 +504,12 @@ export default function App() {
 
         <main className="flex-1 p-4 sm:p-6 lg:p-8">
           <div className="max-w-6xl mx-auto">
+            {errorSincronizacion && (
+              <div className="mb-4 bg-red-50 border-2 border-red-400 text-red-900 rounded-2xl px-4 py-3 text-xs font-bold flex items-center gap-2.5 shadow">
+                <AlertTriangle className="w-4 h-4 text-red-600 shrink-0" />
+                <span>{errorSincronizacion}</span>
+              </div>
+            )}
             {/* 1. PÁGINA INICIAL CON LAS 3 TARJETAS DE ACCESO */}
             {!usuarioActual && (
               <PantallaInicialTarjetas
@@ -645,6 +660,7 @@ export default function App() {
           <ModalListaLaboratoriosCups
             pacientes={pacientes}
             pacienteInicialId={pacienteSeleccionadoId}
+            onActualizarPaciente={handleActualizarPaciente}
             onCerrar={() => setMostrarListaLabsCups(false)}
           />
         )}

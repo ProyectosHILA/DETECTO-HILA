@@ -4,6 +4,12 @@ import { PacienteRegistro, LaboratoriosDOMData } from "../types";
 import { FormularioLaboratorios } from "./FormularioLaboratorios";
 import { ModalListaLaboratoriosCups } from "./ModalListaLaboratoriosCups";
 import {
+  comprimirImagenRapida,
+  esDispositivoMovil,
+  parseJsonSafe,
+} from "../utils/imagenRapida";
+import {
+  Camera,
   FlaskConical,
   Clock,
   AlertTriangle,
@@ -17,6 +23,7 @@ import {
   FileCheck2,
   Loader2,
   ShieldCheck,
+  X,
   XCircle,
   Table2,
 } from "lucide-react";
@@ -68,7 +75,11 @@ export const ModuloLaboratorios: React.FC<ModuloLaboratoriosProps> = ({
   const [conservarPrevios, setConservarPrevios] = useState<boolean>(false);
   const [arrastrandoArchivo, setArrastrandoArchivo] = useState<boolean>(false);
   const [mostrarListaCups, setMostrarListaCups] = useState<boolean>(false);
+  const [camaraAbierta, setCamaraAbierta] = useState<boolean>(false);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const camaraInputRef = useRef<HTMLInputElement | null>(null);
+  const videoRef = useRef<HTMLVideoElement | null>(null);
+  const streamRef = useRef<MediaStream | null>(null);
 
   const pacienteSeleccionado =
     pacientesPendientes.find((p) => p.id === selectedId) || null;
@@ -127,48 +138,6 @@ export const ModuloLaboratorios: React.FC<ModuloLaboratoriosProps> = ({
       reader.readAsDataURL(file);
     });
 
-  const comprimirImagen = (file: File): Promise<{ base64: string; mime: string }> =>
-    new Promise((resolve, reject) => {
-      const url = URL.createObjectURL(file);
-      const img = new Image();
-      img.onload = () => {
-        try {
-          const maxDim = 2000;
-          let { width, height } = img;
-          if (width > maxDim || height > maxDim) {
-            const ratio = Math.min(maxDim / width, maxDim / height);
-            width = Math.round(width * ratio);
-            height = Math.round(height * ratio);
-          }
-          const canvas = document.createElement("canvas");
-          canvas.width = width;
-          canvas.height = height;
-          const ctx = canvas.getContext("2d");
-          if (!ctx) {
-            URL.revokeObjectURL(url);
-            reject(new Error("No se pudo inicializar el lienzo para comprimir la imagen."));
-            return;
-          }
-          ctx.drawImage(img, 0, 0, width, height);
-          const dataUrl = canvas.toDataURL("image/jpeg", 0.85);
-          URL.revokeObjectURL(url);
-          const commaIdx = dataUrl.indexOf(",");
-          resolve({
-            base64: commaIdx >= 0 ? dataUrl.slice(commaIdx + 1) : dataUrl,
-            mime: "image/jpeg",
-          });
-        } catch (e) {
-          URL.revokeObjectURL(url);
-          reject(e);
-        }
-      };
-      img.onerror = () => {
-        URL.revokeObjectURL(url);
-        reject(new Error("No se pudo cargar la imagen seleccionada."));
-      };
-      img.src = url;
-    });
-
   const prepararPayloadDocumento = async (
     file: File,
     mime: string
@@ -209,16 +178,15 @@ export const ModuloLaboratorios: React.FC<ModuloLaboratoriosProps> = ({
           const maxImgPages = Math.min(pdf.numPages, 6);
           for (let p = 1; p <= maxImgPages; p++) {
             const page = await pdf.getPage(p);
-            const viewport = page.getViewport({ scale: 1.4 });
+            const viewport = page.getViewport({ scale: 1.3 });
             const canvas = document.createElement("canvas");
             canvas.width = Math.floor(viewport.width);
             canvas.height = Math.floor(viewport.height);
             const ctx = canvas.getContext("2d");
             if (ctx) {
               await page.render({ canvasContext: ctx, canvas, viewport }).promise;
-              const dataUrl = canvas.toDataURL("image/jpeg", 0.78);
-              const idx = dataUrl.indexOf(",");
-              imagesBase64.push(idx >= 0 ? dataUrl.slice(idx + 1) : dataUrl);
+              const compPage = await comprimirImagenRapida(canvas, 1400, 0.76, 850000);
+              imagesBase64.push(compPage.base64);
             }
           }
         }
@@ -245,52 +213,240 @@ export const ModuloLaboratorios: React.FC<ModuloLaboratoriosProps> = ({
       };
     }
 
-    // Image upload: compress if larger than 1.8 MB
-    if (file.size > 1.8 * 1024 * 1024) {
-      const compressed = await comprimirImagen(file);
-      return {
-        fileBase64: compressed.base64,
-        mimeType: compressed.mime,
-        fileName: file.name,
+    // Siempre comprimir rápidamente fotos/imágenes a JPEG compacto (1400px) para lectura ágil en cualquier dispositivo
+    const compressed = await comprimirImagenRapida(file, 1400, 0.78, 850000);
+    return {
+      fileBase64: compressed.base64,
+      mimeType: compressed.mime,
+      fileName: file.name || `lab_foto_${Date.now()}.jpg`,
+    };
+  };
+
+  const cerrarCamara = () => {
+    if (streamRef.current) {
+      streamRef.current.getTracks().forEach((t) => t.stop());
+      streamRef.current = null;
+    }
+    setCamaraAbierta(false);
+  };
+
+  useEffect(() => {
+    return () => {
+      if (streamRef.current) {
+        streamRef.current.getTracks().forEach((t) => t.stop());
+      }
+    };
+  }, []);
+
+  const abrirCamaraLab = async () => {
+    setErrorPdf(null);
+    if (
+      esDispositivoMovil() ||
+      !navigator.mediaDevices ||
+      !navigator.mediaDevices.getUserMedia
+    ) {
+      camaraInputRef.current?.click();
+      return;
+    }
+    try {
+      const stream = await navigator.mediaDevices.getUserMedia({
+        video: { facingMode: { ideal: "environment" } },
+        audio: false,
+      });
+      streamRef.current = stream;
+      setCamaraAbierta(true);
+      setTimeout(() => {
+        if (videoRef.current) {
+          videoRef.current.srcObject = stream;
+        }
+      }, 60);
+    } catch {
+      camaraInputRef.current?.click();
+    }
+  };
+
+  const capturarFotoLab = async () => {
+    if (!videoRef.current || analizandoPdf) return;
+    const video = videoRef.current;
+    const width = video.videoWidth || 1280;
+    const height = video.videoHeight || 720;
+    const canvas = document.createElement("canvas");
+    canvas.width = width;
+    canvas.height = height;
+    const ctx = canvas.getContext("2d");
+    if (!ctx) return;
+    ctx.drawImage(video, 0, 0, width, height);
+    cerrarCamara();
+
+    setErrorPdf(null);
+    setAnalizandoPdf(true);
+    try {
+      const compressed = await comprimirImagenRapida(canvas, 1400, 0.78, 850000);
+      const response = await fetch("/api/laboratorios/interpretar-pdf", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          fileBase64: compressed.base64,
+          mimeType: compressed.mime,
+          fileName: `camara_lab_${Date.now()}.jpg`,
+        }),
+      });
+      const parsedResp = await parseJsonSafe(response);
+      if (!parsedResp.ok || !parsedResp.data) {
+        const snippet = parsedResp.rawText?.trim().startsWith("<")
+          ? `El servidor devolvió una respuesta temporal (HTTP ${parsedResp.status}). Intente nuevamente.`
+          : parsedResp.rawText?.slice(0, 180) ||
+            `Error interpretando la foto de laboratorio (HTTP ${parsedResp.status}).`;
+        throw new Error(parsedResp.data?.error || snippet);
+      }
+
+      const extracted = (parsedResp.data?.extracted || {}) as LaboratoriosDOMData;
+      const auditoria = parsedResp.data?.auditoria;
+      aplicarExtraccionLaboratorio(extracted, auditoria, `camara_lab_${Date.now()}.jpg`);
+    } catch (err: any) {
+      setErrorPdf(
+        err?.message ||
+          "No se pudo interpretar la fotografía. Verifique que sea legible e inténtelo nuevamente."
+      );
+    } finally {
+      setAnalizandoPdf(false);
+    }
+  };
+
+  const aplicarExtraccionLaboratorio = (
+    extracted: LaboratoriosDOMData,
+    auditoria: any,
+    fileName: string
+  ) => {
+    // Por seguridad clínica: solo se llenan los campos realmente presentes en el documento;
+    // los demás quedan estrictamente vacíos (salvo que el usuario marque conservar previos).
+    const nextData: LaboratoriosDOMData = conservarPrevios
+      ? { ...labsData }
+      : {
+          fotosGases: labsData.fotosGases,
+          autorizacionGasesArteriales: labsData.autorizacionGasesArteriales,
+        };
+
+    const simpleKeys: Array<
+      | "hemograma"
+      | "tpInr"
+      | "fibrinogeno"
+      | "dimeroD"
+      | "pcr"
+      | "astAlt"
+      | "bilirrubina"
+      | "creatinina"
+      | "electrolitos"
+      | "monitoreoGastoUrinario"
+      | "lactatoSerico"
+      | "glucosa"
+      | "aislamientosPrevios"
+    > = [
+      "hemograma",
+      "tpInr",
+      "fibrinogeno",
+      "dimeroD",
+      "pcr",
+      "astAlt",
+      "bilirrubina",
+      "creatinina",
+      "electrolitos",
+      "monitoreoGastoUrinario",
+      "lactatoSerico",
+      "glucosa",
+      "aislamientosPrevios",
+    ];
+
+    for (const k of simpleKeys) {
+      const entry = extracted[k];
+      if (entry?.checked && entry.valor?.trim()) {
+        nextData[k] = {
+          checked: true,
+          fechaHora: entry.fechaHora || "",
+          valor: entry.valor,
+        };
+      } else if (k === "lactatoSerico" && labsData.lactatoSerico?.checked) {
+        nextData.lactatoSerico = labsData.lactatoSerico;
+      } else if (!conservarPrevios) {
+        nextData[k] = { checked: false, fechaHora: "", valor: "" };
+      }
+    }
+
+    if (
+      extracted.gasesPaFiO2?.checked &&
+      (extracted.gasesPaFiO2.pao2 ||
+        extracted.gasesPaFiO2.fio2 ||
+        extracted.gasesPaFiO2.resultado)
+    ) {
+      nextData.gasesPaFiO2 = { ...extracted.gasesPaFiO2 };
+    } else if (labsData.gasesPaFiO2?.checked) {
+      nextData.gasesPaFiO2 = labsData.gasesPaFiO2;
+    } else if (!conservarPrevios) {
+      nextData.gasesPaFiO2 = {
+        checked: false,
+        fechaHora: "",
+        pao2: "",
+        fio2: "",
+        resultado: "",
       };
     }
 
-    const fileBase64 = await fileToBase64(file);
-    return {
-      fileBase64,
-      mimeType: mime,
-      fileName: file.name,
-    };
+    if (
+      extracted.spFiO2?.checked &&
+      (extracted.spFiO2.spo2 ||
+        extracted.spFiO2.fio2 ||
+        extracted.spFiO2.resultado)
+    ) {
+      nextData.spFiO2 = { ...extracted.spFiO2 };
+    } else if (labsData.spFiO2?.checked) {
+      nextData.spFiO2 = labsData.spFiO2;
+    } else if (!conservarPrevios) {
+      nextData.spFiO2 = {
+        checked: false,
+        fechaHora: "",
+        spo2: "",
+        fio2: "",
+        resultado: "",
+      };
+    }
+
+    if (extracted.hemocultivosA3?.tomado && extracted.hemocultivosA3.detalle?.trim()) {
+      nextData.hemocultivosA3 = { ...extracted.hemocultivosA3 };
+    } else if (!conservarPrevios) {
+      nextData.hemocultivosA3 = {
+        tomado: false,
+        fechaHora: "",
+        detalle: "",
+      };
+    }
+
+    dirtyRef.current = true;
+    setLabsData(nextData);
+    setAuditoriaPdf({
+      fileName,
+      pacienteDocumento: auditoria?.pacienteDocumento || {
+        nombreDetectado: "",
+        identificacionDetectada: "",
+        fechaReporte: "",
+      },
+      camposEncontrados: auditoria?.camposEncontrados || [],
+      camposVacios: auditoria?.camposVacios || [],
+    });
   };
 
   const procesarDocumentoLaboratorio = async (file: File) => {
     if (analizandoPdf) return;
     setErrorPdf(null);
 
-    const ext = file.name.toLowerCase();
-    const mime =
-      file.type ||
-      (ext.endsWith(".pdf")
-        ? "application/pdf"
-        : ext.endsWith(".png")
-        ? "image/png"
-        : ext.endsWith(".webp")
-        ? "image/webp"
-        : ext.endsWith(".jpg") || ext.endsWith(".jpeg")
-        ? "image/jpeg"
-        : "");
+    const ext = (file.name || "").toLowerCase();
+    const isPdf = file.type === "application/pdf" || ext.endsWith(".pdf");
+    const isImage =
+      file.type.startsWith("image/") ||
+      /\.(jpg|jpeg|png|webp|heic|heif|bmp)$/i.test(ext);
 
-    const allowed = new Set([
-      "application/pdf",
-      "image/png",
-      "image/jpeg",
-      "image/jpg",
-      "image/webp",
-    ]);
-
-    if (!allowed.has(mime)) {
+    if (!isPdf && !isImage) {
       setErrorPdf(
-        "Formato inválido. Por favor adjunte un archivo PDF (.pdf) o imagen clínica (.png, .jpg, .webp)."
+        "Formato inválido. Por favor adjunte un archivo PDF (.pdf) o foto/imagen clínica (.png, .jpg, .webp, .heic)."
       );
       return;
     }
@@ -299,6 +455,8 @@ export const ModuloLaboratorios: React.FC<ModuloLaboratoriosProps> = ({
       setErrorPdf("El archivo supera el límite máximo permitido de 25 MB.");
       return;
     }
+
+    const mime = isPdf ? "application/pdf" : file.type || "image/jpeg";
 
     setAnalizandoPdf(true);
     try {
@@ -309,128 +467,19 @@ export const ModuloLaboratorios: React.FC<ModuloLaboratoriosProps> = ({
         body: JSON.stringify(requestBody),
       });
 
-      const rawRespText = await response.text();
-      let payload: any = null;
-      try {
-        payload = rawRespText ? JSON.parse(rawRespText) : null;
-      } catch {
-        payload = null;
+      const parsedResp = await parseJsonSafe(response);
+
+      if (!parsedResp.ok || !parsedResp.data) {
+        const snippet = parsedResp.rawText?.trim().startsWith("<")
+          ? `El servidor devolvió una respuesta HTML inesperada (HTTP ${parsedResp.status}). Intente nuevamente o adjunte el documento en otro formato.`
+          : parsedResp.rawText?.slice(0, 180) ||
+            `Error interpretando el documento de laboratorio (HTTP ${parsedResp.status}).`;
+        throw new Error(parsedResp.data?.error || snippet);
       }
 
-      if (!response.ok || !payload) {
-        const snippet = rawRespText?.trim().startsWith("<")
-          ? `El servidor devolvió una respuesta HTML inesperada (HTTP ${response.status}). Intente nuevamente o adjunte el documento en otro formato.`
-          : rawRespText?.slice(0, 180) ||
-            `Error interpretando el documento de laboratorio (HTTP ${response.status}).`;
-        throw new Error(payload?.error || snippet);
-      }
-
-      const extracted = (payload?.extracted || {}) as LaboratoriosDOMData;
-      const auditoria = payload?.auditoria;
-
-      // Por seguridad clínica: solo se llenan los campos realmente presentes en el documento;
-      // los demás quedan estrictamente vacíos (salvo que el usuario marque conservar previos).
-      const nextData: LaboratoriosDOMData = conservarPrevios ? { ...labsData } : {};
-
-      const simpleKeys: Array<
-        | "hemograma"
-        | "tpInr"
-        | "fibrinogeno"
-        | "dimeroD"
-        | "pcr"
-        | "astAlt"
-        | "bilirrubina"
-        | "creatinina"
-        | "electrolitos"
-        | "monitoreoGastoUrinario"
-        | "lactatoSerico"
-        | "glucosa"
-        | "aislamientosPrevios"
-      > = [
-        "hemograma",
-        "tpInr",
-        "fibrinogeno",
-        "dimeroD",
-        "pcr",
-        "astAlt",
-        "bilirrubina",
-        "creatinina",
-        "electrolitos",
-        "monitoreoGastoUrinario",
-        "lactatoSerico",
-        "glucosa",
-        "aislamientosPrevios",
-      ];
-
-      for (const k of simpleKeys) {
-        const entry = extracted[k];
-        if (entry?.checked && entry.valor?.trim()) {
-          nextData[k] = {
-            checked: true,
-            fechaHora: entry.fechaHora || "",
-            valor: entry.valor,
-          };
-        } else if (!conservarPrevios) {
-          nextData[k] = { checked: false, fechaHora: "", valor: "" };
-        }
-      }
-
-      if (
-        extracted.gasesPaFiO2?.checked &&
-        (extracted.gasesPaFiO2.pao2 ||
-          extracted.gasesPaFiO2.fio2 ||
-          extracted.gasesPaFiO2.resultado)
-      ) {
-        nextData.gasesPaFiO2 = { ...extracted.gasesPaFiO2 };
-      } else if (!conservarPrevios) {
-        nextData.gasesPaFiO2 = {
-          checked: false,
-          fechaHora: "",
-          pao2: "",
-          fio2: "",
-          resultado: "",
-        };
-      }
-
-      if (
-        extracted.spFiO2?.checked &&
-        (extracted.spFiO2.spo2 ||
-          extracted.spFiO2.fio2 ||
-          extracted.spFiO2.resultado)
-      ) {
-        nextData.spFiO2 = { ...extracted.spFiO2 };
-      } else if (!conservarPrevios) {
-        nextData.spFiO2 = {
-          checked: false,
-          fechaHora: "",
-          spo2: "",
-          fio2: "",
-          resultado: "",
-        };
-      }
-
-      if (extracted.hemocultivosA3?.tomado && extracted.hemocultivosA3.detalle?.trim()) {
-        nextData.hemocultivosA3 = { ...extracted.hemocultivosA3 };
-      } else if (!conservarPrevios) {
-        nextData.hemocultivosA3 = {
-          tomado: false,
-          fechaHora: "",
-          detalle: "",
-        };
-      }
-
-      dirtyRef.current = true;
-      setLabsData(nextData);
-      setAuditoriaPdf({
-        fileName: file.name,
-        pacienteDocumento: auditoria?.pacienteDocumento || {
-          nombreDetectado: "",
-          identificacionDetectada: "",
-          fechaReporte: "",
-        },
-        camposEncontrados: auditoria?.camposEncontrados || [],
-        camposVacios: auditoria?.camposVacios || [],
-      });
+      const extracted = (parsedResp.data?.extracted || {}) as LaboratoriosDOMData;
+      const auditoria = parsedResp.data?.auditoria;
+      aplicarExtraccionLaboratorio(extracted, auditoria, file.name || "documento");
     } catch (err: any) {
       setErrorPdf(
         err?.message ||
@@ -441,8 +490,12 @@ export const ModuloLaboratorios: React.FC<ModuloLaboratoriosProps> = ({
       if (fileInputRef.current) {
         fileInputRef.current.value = "";
       }
+      if (camaraInputRef.current) {
+        camaraInputRef.current.value = "";
+      }
     }
   };
+
 
   const formatearTiempo = (totalSeg: number) => {
     const mins = Math.floor(Math.max(0, totalSeg) / 60);
@@ -464,8 +517,37 @@ export const ModuloLaboratorios: React.FC<ModuloLaboratoriosProps> = ({
       dirtyRef.current = false;
       lastSnapRef.current = JSON.stringify(labsData || {});
 
+      const labPayload: LaboratoriosDOMData = { ...labsData };
+      delete labPayload.fotosGases;
+      delete labPayload.autorizacionGasesArteriales;
+      if (
+        labPayload.lactatoSerico &&
+        !labPayload.lactatoSerico.checked &&
+        !labPayload.lactatoSerico.valor?.trim()
+      ) {
+        delete labPayload.lactatoSerico;
+      }
+      if (
+        labPayload.gasesPaFiO2 &&
+        !labPayload.gasesPaFiO2.checked &&
+        !labPayload.gasesPaFiO2.pao2?.trim() &&
+        !labPayload.gasesPaFiO2.fio2?.trim() &&
+        !labPayload.gasesPaFiO2.resultado?.trim()
+      ) {
+        delete labPayload.gasesPaFiO2;
+      }
+      if (
+        labPayload.spFiO2 &&
+        !labPayload.spFiO2.checked &&
+        !labPayload.spFiO2.spo2?.trim() &&
+        !labPayload.spFiO2.fio2?.trim() &&
+        !labPayload.spFiO2.resultado?.trim()
+      ) {
+        delete labPayload.spFiO2;
+      }
+
       await onActualizarPaciente(pacienteSeleccionado.id, {
-        laboratorios: labsData,
+        laboratorios: labPayload,
         estadosModulos: {
           fase1Validada: pacienteSeleccionado.estadosModulos?.fase1Validada ?? true,
           checklist1Completado: pacienteSeleccionado.estadosModulos?.checklist1Completado ?? false,
@@ -633,7 +715,18 @@ export const ModuloLaboratorios: React.FC<ModuloLaboratoriosProps> = ({
           <input
             ref={fileInputRef}
             type="file"
-            accept=".pdf,application/pdf,image/png,image/jpeg,image/webp"
+            accept=".pdf,application/pdf,image/*"
+            className="hidden"
+            onChange={(e) => {
+              const file = e.target.files?.[0];
+              if (file) procesarDocumentoLaboratorio(file);
+            }}
+          />
+          <input
+            ref={camaraInputRef}
+            type="file"
+            accept="image/*"
+            capture="environment"
             className="hidden"
             onChange={(e) => {
               const file = e.target.files?.[0];
@@ -677,20 +770,79 @@ export const ModuloLaboratorios: React.FC<ModuloLaboratoriosProps> = ({
                 <div className="p-3 bg-white border border-teal-200 rounded-2xl text-teal-700 shadow-sm">
                   <FileUp className="w-7 h-7" />
                 </div>
-                <div className="text-center sm:text-left space-y-1">
+                <div className="text-center sm:text-left space-y-1 flex-1">
                   <p className="text-sm font-black text-slate-900">
-                    Haga clic aquí o arrastre el PDF / imagen del laboratorio
+                    Tome una foto o suba el PDF / imagen del laboratorio
                   </p>
                   <p className="text-[11px] text-slate-500">
-                    Formatos soportados: <strong>PDF</strong>, PNG, JPG, WEBP (máx. 25 MB) · Extracción estricta sin datos inventados.
+                    Formatos soportados: <strong>PDF</strong>, foto de cámara, PNG, JPG, WEBP, HEIC · Extracción rápida sin datos inventados.
                   </p>
                 </div>
-                <span className="bg-[#0b4d6c] hover:bg-teal-800 text-white font-black text-xs px-4 py-2.5 rounded-xl shadow-sm shrink-0">
-                  Seleccionar Archivo
-                </span>
+                <div className="flex flex-wrap items-center justify-center gap-2 shrink-0">
+                  <button
+                    type="button"
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      abrirCamaraLab();
+                    }}
+                    className="bg-teal-700 hover:bg-teal-600 text-white font-black text-xs px-4 py-2.5 rounded-xl shadow-sm flex items-center gap-1.5 cursor-pointer"
+                  >
+                    <Camera className="w-4 h-4" />
+                    <span>Tomar Foto</span>
+                  </button>
+                  <span className="bg-[#0b4d6c] hover:bg-teal-800 text-white font-black text-xs px-4 py-2.5 rounded-xl shadow-sm">
+                    Seleccionar Archivo
+                  </span>
+                </div>
               </div>
             )}
           </div>
+
+          {camaraAbierta && (
+            <div className="fixed inset-0 z-[80] bg-black/80 backdrop-blur-sm flex items-center justify-center p-4">
+              <div className="bg-slate-900 border-2 border-teal-400 rounded-3xl max-w-lg w-full overflow-hidden shadow-2xl">
+                <div className="px-4 py-3 bg-[#0b4d6c] text-white flex items-center justify-between">
+                  <span className="text-xs font-black uppercase flex items-center gap-2">
+                    <Camera className="w-4 h-4 text-teal-300" />
+                    Capturar Foto de Laboratorio
+                  </span>
+                  <button
+                    type="button"
+                    onClick={cerrarCamara}
+                    className="p-1 rounded-lg bg-white/15 hover:bg-white/25 text-white cursor-pointer"
+                  >
+                    <X className="w-4 h-4" />
+                  </button>
+                </div>
+                <div className="p-3 bg-black flex justify-center">
+                  <video
+                    ref={videoRef}
+                    autoPlay
+                    playsInline
+                    muted
+                    className="w-full max-h-[60vh] rounded-xl object-contain"
+                  />
+                </div>
+                <div className="p-4 flex items-center justify-end gap-3 bg-slate-900">
+                  <button
+                    type="button"
+                    onClick={cerrarCamara}
+                    className="px-4 py-2 rounded-xl text-xs font-bold bg-slate-700 text-white hover:bg-slate-600 cursor-pointer"
+                  >
+                    Cancelar
+                  </button>
+                  <button
+                    type="button"
+                    onClick={capturarFotoLab}
+                    className="px-5 py-2.5 rounded-xl text-xs font-black bg-emerald-500 hover:bg-emerald-400 text-slate-950 flex items-center gap-2 shadow cursor-pointer"
+                  >
+                    <Camera className="w-4 h-4" />
+                    Capturar y Analizar
+                  </button>
+                </div>
+              </div>
+            </div>
+          )}
 
           {errorPdf && (
             <div className="bg-red-50 border border-red-300 text-red-900 rounded-xl px-4 py-3 text-xs font-bold flex items-center gap-2">
@@ -783,6 +935,7 @@ export const ModuloLaboratorios: React.FC<ModuloLaboratoriosProps> = ({
           <ModalListaLaboratoriosCups
             pacientes={pacientesPendientes}
             pacienteInicialId={pacienteSeleccionado.id}
+            onActualizarPaciente={onActualizarPaciente}
             onCerrar={() => setMostrarListaCups(false)}
           />
         )}
@@ -975,6 +1128,7 @@ export const ModuloLaboratorios: React.FC<ModuloLaboratoriosProps> = ({
         <ModalListaLaboratoriosCups
           pacientes={pacientesPendientes}
           pacienteInicialId={selectedId}
+          onActualizarPaciente={onActualizarPaciente}
           onCerrar={() => setMostrarListaCups(false)}
         />
       )}

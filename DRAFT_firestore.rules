@@ -130,6 +130,43 @@ service cloud.firestore {
       allow delete: if isValidId(pacienteId) && existing().enPapelera == true;
     }
 
+    function isValidFotoGas(data, pacienteId, fotoId) {
+      let requiredKeys = ['id', 'pacienteId', 'tipo', 'mimeType', 'fileName', 'dataBase64', 'fechaCaptura'];
+      return data.keys().hasAll(requiredKeys) &&
+        data.keys().hasOnly(requiredKeys) &&
+        isValidId(data.id) &&
+        data.id == fotoId &&
+        isValidId(data.pacienteId) &&
+        data.pacienteId == pacienteId &&
+        data.tipo in ['venosa', 'arterial'] &&
+        data.mimeType in ['image/jpeg', 'image/png', 'image/webp', 'application/pdf'] &&
+        data.fileName is string && data.fileName.size() >= 1 && data.fileName.size() <= 200 &&
+        data.dataBase64 is string && data.dataBase64.size() >= 16 && data.dataBase64.size() <= 950000 &&
+        (data.fechaCaptura is int || data.fechaCaptura is float) && data.fechaCaptura > 0;
+    }
+
+    match /pacientes/{pacienteId}/fotosGases/{fotoId} {
+      allow get: if isValidId(pacienteId) &&
+        isValidId(fotoId) &&
+        exists(/databases/$(database)/documents/pacientes/$(pacienteId));
+      allow list: if exists(/databases/$(database)/documents/pacientes/$(pacienteId)) &&
+        resource.data.pacienteId == pacienteId;
+      allow create: if isValidId(pacienteId) &&
+        isValidId(fotoId) &&
+        exists(/databases/$(database)/documents/pacientes/$(pacienteId)) &&
+        isValidFotoGas(incoming(), pacienteId, fotoId);
+      allow update: if isValidId(pacienteId) &&
+        isValidId(fotoId) &&
+        exists(/databases/$(database)/documents/pacientes/$(pacienteId)) &&
+        isValidFotoGas(incoming(), pacienteId, fotoId) &&
+        incoming().id == existing().id &&
+        incoming().pacienteId == existing().pacienteId;
+      allow delete: if isValidId(pacienteId) &&
+        isValidId(fotoId) &&
+        exists(/databases/$(database)/documents/pacientes/$(pacienteId)) &&
+        get(/databases/$(database)/documents/pacientes/$(pacienteId)).data.enPapelera == true;
+    }
+
     match /counters/{counterId} {
       allow get: if counterId == 'pacientes_seq';
       allow create: if counterId == 'pacientes_seq' &&
